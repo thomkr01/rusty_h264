@@ -298,6 +298,14 @@ impl StreamDecoder {
         self.take_ready(true)
     }
 
+    /// How many pictures were begun and not returned yet. A picture that is lost in
+    /// a damaged stream does not count any more, so a player can tell which of its
+    /// time stamps belong to no picture.
+    pub fn pending(&self) -> usize {
+        let field = self.d.interlaced.as_ref().is_some_and(|e| e.is_open());
+        self.waiting.len() + self.turn.len() + usize::from(self.open.is_some()) + usize::from(field)
+    }
+
     /// Hands a frame back, so that a later picture is decoded into its memory.
     pub fn recycle_frame(&mut self, frame: YuvFrame) {
         if self.spare.len() < self.workers.len() {

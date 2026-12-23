@@ -144,6 +144,12 @@ impl Decoder16 {
         self.next_late()
     }
 
+    /// How many pictures were begun and not returned yet. A picture that is lost in
+    /// a damaged stream does not count any more.
+    pub fn pending(&self) -> usize {
+        self.state.late.len() + usize::from(self.engine.is_open())
+    }
+
     /// Picture order count of the frame returned last. Sorting the frames of an IDR
     /// period by it gives display order.
     pub fn last_poc(&self) -> i32 {

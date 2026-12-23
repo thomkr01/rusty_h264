@@ -387,3 +387,27 @@ fn size_changes_between_two_fields() {
         }
     }
 }
+
+/// A player that keeps one time stamp for each picture has to know which are lost.
+#[test]
+fn pending_counts_no_lost_picture() {
+    for s in [
+        &include_bytes!("../../../tests/conformance_data/fields.264")[..],
+        include_bytes!("../../../tests/conformance_data/weighted_b.264"),
+    ] {
+        let units = split_annex_b(s);
+        for lost in 0..units.len() {
+            let mut stream = StreamDecoder::new(2, 2);
+            for (i, unit) in units.iter().enumerate() {
+                // The first bytes are right, so the picture begins.
+                let unit = if i == lost && matches!(unit[0] & 31, 1 | 5) { &unit[..unit.len().min(9)] } else { unit };
+                let _ = stream.decode_nal(unit);
+            }
+            // Only a frame that is incomplete at the end can be counted and not come.
+            let pending = stream.pending();
+            let left = stream.flush().len();
+            assert!(left == pending || lost + 2 >= units.len() && left + 1 == pending, "{lost}: {left} of {pending}");
+            assert_eq!(stream.pending().min(1), pending - left);
+        }
+    }
+}

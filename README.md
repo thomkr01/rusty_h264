@@ -7,6 +7,9 @@
 > - `StreamInfo` reads the size, colors, bit depth and reorder depth from the header of a stream.
 > - B slices in a Baseline stream do not cause a panic.
 > - A damaged stream that changes its size without an IDR picture does not cause a panic.
+> - A damaged interlaced stream that changes its size within a frame does not cause a panic, and a lost
+>   field is filled from the other field.
+> - `pending()` tells how many pictures are still to come.
 >
 > This copy has only the source code and its tests. The benchmarks, documents and fuzz targets are in
 > the original, so some links below do not work here. The text below is from the original.

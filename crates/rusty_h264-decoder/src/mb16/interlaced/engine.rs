@@ -1059,6 +1059,11 @@ impl<S: Sample> Engine<S> {
         Ok(())
     }
 
+    /// Whether a frame is begun and not output yet.
+    pub(crate) fn is_open(&self) -> bool {
+        self.cur.is_some()
+    }
+
     /// Outputs the current frame if it has a finished field, complete or not.
     pub(crate) fn flush(&mut self, host: &mut impl Host<S>) {
         let Some(c) = self.cur.take_if(|c| c.done != 0 && c.next >= c.total) else {
