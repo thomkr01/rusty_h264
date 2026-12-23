@@ -269,7 +269,7 @@ fn single_field_at_the_end() {
     let half = dec.flush().expect("the single field");
     assert!(dec.flush().is_none());
     let rows: Vec<&[u8]> = half.y.chunks(half.width).collect();
-    assert!(rows.iter().skip(1).step_by(2).all(|r| r.iter().all(|&v| v == 128)));
+    assert!(rows.chunks(2).all(|pair| pair[0] == pair[1]));
     let whole = Decoder::new().decode_stream(s).expect("decode");
     let last: Vec<&[u8]> = whole[got.len()].y.chunks(half.width).collect();
     assert!((0..rows.len()).step_by(2).all(|y| rows[y] == last[y]));
@@ -327,4 +327,63 @@ fn size_changes_without_an_idr() {
         }
     }
     assert!(sizes.len() > 1, "{sizes:?}");
+}
+
+/// A sequence parameter set with another height, in macroblock rows of a field.
+fn with_height(sps: &[u8], rows: u32) -> Vec<u8> {
+    // Without the bytes that keep a start code out.
+    let kept = |i: &usize| *i < 6 || sps[i - 2..=*i] != [0, 0, 3];
+    let bits: String = (4..sps.len()).filter(kept).map(|i| format!("{:08b}", sps[i])).collect();
+    let ue = |at: usize| {
+        let zeros = bits[at..].find('1').unwrap();
+        (u32::from_str_radix(&bits[at + zeros..=at + 2 * zeros], 2).unwrap() - 1, at + 2 * zeros + 1)
+    };
+    assert_eq!(sps[1], 100);
+    let mut at = ue(ue(ue(ue(0).1).1).1).1; // the id, the chroma format and the depths
+    assert_eq!(&bits[at..at + 2], "00"); // no scaling lists
+    at = ue(at + 2).1; // the length of frame_num
+    let (kind, next) = ue(at);
+    at = if kind == 0 { ue(next).1 } else { next };
+    assert_ne!(kind, 1);
+    at = ue(ue(at).1 + 1).1; // the references, gaps, the width
+    let code = format!("{rows:b}");
+    let mut out = bits[..at].to_owned() + &"0".repeat(code.len() - 1) + &code + &bits[ue(at).1..];
+    out += &"0".repeat(out.len().wrapping_neg() % 8);
+    let mut unit = sps[..4].to_vec();
+    for i in (0..out.len()).step_by(8) {
+        let byte = u8::from_str_radix(&out[i..i + 8], 2).unwrap();
+        if byte <= 3 && unit.ends_with(&[0, 0]) {
+            unit.push(3);
+        }
+        unit.push(byte);
+    }
+    unit
+}
+
+/// A damaged stream whose first field says another size than its second.
+#[test]
+fn size_changes_between_two_fields() {
+    let s = include_bytes!("../../../tests/conformance_data/fields.264");
+    let units = split_annex_b(s);
+    let sps = *units.iter().find(|n| n[0] & 31 == 7).unwrap();
+    let info = rusty_h264_decoder::StreamInfo::parse(sps).unwrap();
+    let small = with_height(sps, 1);
+    let less = rusty_h264_decoder::StreamInfo::parse(&small).unwrap();
+    assert!(less.width == info.width && less.height < info.height);
+    let fields = units.iter().filter(|n| matches!(n[0] & 31, 1 | 5)).count();
+    for at in 0..fields {
+        let (mut stream, mut n) = (StreamDecoder::new(2, 2), 0);
+        for unit in &units {
+            let field = matches!(unit[0] & 31, 1 | 5);
+            if field && n == at {
+                let _ = stream.decode_nal(&small);
+            }
+            let res = stream.decode_nal(unit).map(|_| ());
+            assert!(!format!("{res:?}").contains("panicked"), "{at}: {res:?}");
+            if field && n == at {
+                let _ = stream.decode_nal(sps);
+            }
+            n += usize::from(field);
+        }
+    }
 }

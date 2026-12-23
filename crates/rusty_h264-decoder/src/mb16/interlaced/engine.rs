@@ -328,12 +328,16 @@ impl Engine<u8> {
 impl<S: Sample> Engine<S> {
     /// Whether a picture with this header is the second field of the current
     /// frame (§7.4.1.2.4).
-    fn is_second_field(&self, h: &Head) -> bool {
+    fn is_second_field(&self, h: &Head, sps: &ActiveSps) -> bool {
         self.cur.as_ref().is_some_and(|c| {
             h.st != FRM
                 && c.st == 1 - h.st
                 && c.done == bits(c.st)
                 && c.frame_num == h.frame_num
+                // Only a damaged stream changes these within a frame.
+                && c.w == sps.pic_width_in_mbs
+                && c.pic.ch == sps.pic_height_in_mbs * 16
+                && c.pic.depth == sps.depth
                 && (!h.is_idr || c.idr_frame)
         })
     }
@@ -917,7 +921,7 @@ impl<S: Sample> Engine<S> {
         rows: usize,
         max_fn: u32,
     ) -> Result<(), DecodeError> {
-        let second = self.is_second_field(h);
+        let second = self.is_second_field(h, sps);
         if !second {
             self.flush(host);
             if self.cur.take().is_some() {
@@ -1062,12 +1066,17 @@ impl<S: Sample> Engine<S> {
         };
         let mut c = *c;
         if c.done != 3 {
-            // The lines of the field that never came.
+            // The lines of the field that never came are those of the other one.
             let missing = (c.done == 1) as usize;
             for (i, p) in c.planes.iter_mut().enumerate() {
                 let w = if i == 0 { c.w * 16 } else { c.w * 8 };
-                for row in p.chunks_mut(w).skip(missing).step_by(2) {
-                    row.fill(grey(c.pic.depth[(i > 0) as usize]));
+                for pair in p.chunks_exact_mut(2 * w) {
+                    let (top, bottom) = pair.split_at_mut(w);
+                    if missing == TOP {
+                        top.copy_from_slice(bottom);
+                    } else {
+                        bottom.copy_from_slice(top);
+                    }
                 }
             }
         }

@@ -917,7 +917,7 @@ impl Decoder {
     ///
     /// Only interlaced streams hold one back, when a field comes without the other
     /// field of its frame: that shows only once the next frame starts, or here.
-    /// The missing lines are grey.
+    /// The missing lines are those of the other field.
     pub fn flush(&mut self) -> Option<YuvFrame> {
         if self.late.is_empty() {
             self.finish_interlaced();
