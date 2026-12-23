@@ -1,0 +1,106 @@
+# Build the codec for the x86-64-v3 microarchitecture level (AVX2 + FMA + BMI1/2).
+#
+# WHY: with no target-cpu set, Rust compiles for BASELINE x86-64 = SSE2, and LLVM will
+# not emit a single 256-bit instruction. Measured on this workspace by counting emitted
+# instructions (deterministic, no timing involved):
+#
+#     metric                     baseline        x86-64-v3 / native
+#     ymm  (AVX2, 256-bit)              0                    1,463
+#     VEX-encoded instructions          0                    2,284
+#     xmm  (SSE, 128-bit)           4,145                    2,235
+#
+# ffmpeg's H.264 decoder is hand-written AVX2 with runtime dispatch, so every
+# auto-vectorized loop we have was running half-width against it. That is a SYSTEMIC
+# factor sitting under every stage at once, which is the shape the measured gap has
+# (uniform ~2.4x across deblock and non-deblock alike) and which no single kernel
+# explains. See docs/WHYS-decoder-perf.md.
+#
+# THIS COSTS NO SAFETY. It is a codegen flag, not a code change: the codec core remains
+# `#![forbid(unsafe_code)]`. What it costs is PORTABILITY — a v3 binary requires AVX2,
+# i.e. Intel Haswell (2013+) or AMD Excavator/Zen (2015+). Older CPUs will SIGILL.
+#
+# WHY v3 AND NOT `native`: `native` pins the binary to the BUILD machine's exact CPU,
+# which is wrong for anything you distribute. Compared here, `native` adds only
+# aes/sha/vaes/gfni/pclmulqdq/adx/rdrand/xsave* over v3 — crypto and housekeeping, none
+# of which this codec uses. v3 is the portable standard level that captures the win.
+#
+# SCOPE: this file affects builds run from THIS workspace (our CLI, examples, benches).
+# It does NOT propagate to downstream consumers of the published crates — a library must
+# not dictate an ISA floor to its dependents. Document the flag for them instead.
+#
+# TO OPT OUT (e.g. CI on a pre-AVX2 runner, or to reproduce the SSE2 baseline):
+#     CARGO_BUILD_RUSTFLAGS="" cargo build --release
+# or delete this file. The scalar/portable code paths are unchanged either way.
+#
+# STILL UNMEASURED: what this is WORTH. The paired A/B ran on a box at 96% foreign load
+# and returned z=0.33 with the reference arm itself drifting 27% mid-run — that is not
+# evidence of a win NOR against one. The instruction counts above are certain; the
+# speedup is not. Re-measure on a quiet box (bench/pinvs.ps1) before quoting a number.
+
+# ---------------------------------------------------------------------------
+# EXPLOIT MITIGATIONS (hardening gates H-04, H-31), added 2026-09-07.
+#
+# What this file was before that audit: the one `target-cpu` line below, and
+# nothing else. The audit recorded H-04 as a FAIL rather than a pass, on the
+# rule that a present file is not a passing gate -- the flags that matter for
+# mitigation were simply absent, and the file existing is why nobody looked.
+#
+# `force-frame-pointers` costs one register and is the only entry here with a
+# runtime price. It buys accurate unwinding and profiling, which is what turns a
+# crash report into a fix; a decoder that has just removed every panic from its
+# parse path should be able to read the stack of the one that still gets through.
+# Its instruction-count cost is measured and recorded in the audit's H-04 row --
+# if it ever stops being worth it, waive it there rather than deleting it here.
+
+# `-tail-dup-size=4` (LLVM's tail-duplication budget; default 2) was priced on the
+# exact instrument (callgrind Ir, docs/plans/ir-wins-ledger.md, vein V14): 4
+# measured -7.5M Ir on the seven-stream corpus with every stream lower; 6 gave
+# -4.7M and 10 -3.8M with the CAVLC streams rising. Duplicating small blocks into
+# their predecessors removes taken jumps; it never changes what is computed.
+[target.'cfg(target_arch = "x86_64")']
+rustflags = ["-C", "target-cpu=x86-64-v3", "-C", "force-frame-pointers=yes", "-C", "llvm-args=-tail-dup-size=4"]
+
+# MEASURED COST OF THIS SECTION (deterministic instruction census of the linked
+# decode binary, bench/decbin_text_census.sh -- same toolchain and source give
+# the same number under any load):
+#
+#     baseline (no mitigations)      285,897
+#     + control-flow-guard           310,230   +24,333  (+8.5%)
+#     + force-frame-pointers         311,457   + 1,227  (+0.4%)
+#
+# The split inverts the usual assumption: FRAME POINTERS ARE ALMOST FREE here and
+# CFG is the whole cost. Note this is a STATIC count -- CFG instruments indirect
+# calls, and this codec's hot loops are direct or inlined, so the dynamic cost is
+# expected to be far below 8.5%. It has not been measured on this box, which is
+# permanently loaded; treat 8.5% as a ceiling, not an estimate.
+#
+# CFG is kept because H-31 is a v1.0.0-blocking gate and this is what closes it.
+# If a quiet-box measurement later shows the dynamic cost is real, waive H-31 in
+# docs/plans/use-protection-please.md with that number rather than deleting this.
+
+# WINDOWS: Control Flow Guard. The audit read the shipped PE header and found
+# DllCharacteristics = 0x8160 -- ASLR, high-entropy ASLR and DEP all set by
+# default, GUARD_CF absent. It is the one mitigation the toolchain does not give
+# for free, and the only crate carrying `unsafe` is a SIMD kernel library, which
+# is exactly the shape CFG defends: an indirect call through a corrupted pointer.
+[target.'cfg(all(windows, target_arch = "x86_64"))']
+rustflags = ["-C", "control-flow-guard"]
+
+# LINUX: full RELRO with immediate binding (the GOT is read-only before main
+# runs), a non-executable stack, and PIE so ASLR covers the executable itself.
+[target.'cfg(all(target_os = "linux", target_arch = "x86_64"))']
+rustflags = [
+  "-C", "relocation-model=pic",
+  "-C", "link-arg=-Wl,-z,relro,-z,now",
+  "-C", "link-arg=-Wl,-z,noexecstack",
+]
+
+# aarch64: NEON is the baseline, so there is no target-cpu to set here -- but the
+# frame pointer and the linker hardening apply just the same.
+[target.'cfg(all(target_os = "linux", target_arch = "aarch64"))']
+rustflags = [
+  "-C", "force-frame-pointers=yes",
+  "-C", "relocation-model=pic",
+  "-C", "link-arg=-Wl,-z,relro,-z,now",
+  "-C", "link-arg=-Wl,-z,noexecstack",
+]

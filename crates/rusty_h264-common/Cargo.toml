@@ -1,0 +1,104 @@
+[package]
+name = "rusty_h264-common"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+authors.workspace = true
+rust-version.workspace = true
+readme = "README.md"
+documentation = "https://docs.rs/rusty_h264-common"
+description = "Shared primitives for the rusty_h264 pure-Rust H.264 codec: bitstream I/O, Exp-Golomb, NAL/Annex-B, transforms, intra prediction, motion compensation and deblocking. forbid(unsafe). BSD-2."
+keywords = ["h264", "avc", "video", "codec", "bitstream"]
+categories = ["multimedia::video", "multimedia::encoding", "encoding"]
+
+[dependencies]
+wide = { workspace = true }
+# Safe [u8] ↔ [u128] view for 16-byte-aligned plane buffers (AlignedBytes), so the
+# openh264 spatial asm kernels can load aligned row chunks. No unsafe in this crate.
+bytemuck = "1"
+# Optional openh264 asm kernels (deblock, …). The unsafe FFI is quarantined inside
+# that crate; we call only its safe wrappers, so this crate stays forbid(unsafe).
+rusty_h264-accel = { path = "../rusty_h264-accel", version = "0.19.0", optional = true }
+# Our own allocator, installed process-wide. Declared HERE because every crate and
+# every one of the 43 example/bench binaries links this crate, so one declaration
+# covers all routes. See the hazard note in src/lib.rs before making this non-optional.
+rusty_alloc-api = { version = "2.6.0", optional = true }
+# Pure-Rust libm: required without std (f64::sqrt & co. are std-only), and
+# with std it makes float decisions deterministic across hosts and chips.
+libm = { version = "0.2", optional = true }
+# A `Sync` once-cell without `std` (the encoder caches tables and knobs in
+# statics); `race::OnceBox` is pure Rust over atomics and needs only `alloc`.
+once_cell = { version = "1", default-features = false, features = ["race", "alloc"] }
+
+[features]
+# `global-alloc` AND `asm` are on by default (asm default since 2026-08-27: the
+# scalar-by-default codec crates were audit finding X2 — every per-crate build,
+# test and bench silently measured the scalar path). Downstream consumers who
+# install their own `#[global_allocator]` or want the pure-scalar codec should
+# depend with `default-features = false` (and opt back in as needed).
+default = ["std", "global-alloc", "asm"]
+# `std`: the stage profiler's clock and stderr prints. Without it the crate is
+# `no_std` + `alloc`.
+std = []
+# Install `rusty_alloc` as the process-wide allocator.
+global-alloc = ["dep:rusty_alloc-api"]
+# Portable Rust SIMD kernels (x86-64 SSE2/AVX2, aarch64 NEON) — no assembler.
+asm = ["dep:rusty_h264-accel"]
+# Enable the in-process stage profiler (src/prof.rs). Off by default → zero
+# overhead, release byte-identical. Turn on for `profile_decode`-style measurement.
+profile = ["std"]
+libm = ["dep:libm"]
+# Runtime env A/B knobs (RS_H264_*, RFF_ABL_*): OFF in release builds -- every routing
+# decision they gate is a compile-time constant (the shipped arm). Turn on to A/B.
+knobs = ["rusty_h264-accel?/knobs"]
+# Per-twin CALL census (scalar vs kernel share). Diagnostic builds only.
+census = ["rusty_h264-accel?/census"]
+
+# `unsafe_code = "forbid"` is applied as a crate attribute in lib.rs, gated on
+# `not(feature = "profile")` — the shipped build forbids unsafe; the profile-only
+# measurement build unlocks the `rdtsc` timer (a dev tool, never shipped).
+
+# Diagnostic counters are 64-bit atomics; riscv32 has no native 64-bit
+# atomics, so those targets take the pure-Rust fallback.
+[target.'cfg(not(target_has_atomic = "64"))'.dependencies]
+portable-atomic = { version = "1", default-features = false, features = ["fallback"] }
+
+# OPT-OUT FROM THE WORKSPACE `unsafe_code = "forbid"` DEFAULT -- but only for the
+# non-default `profile` feature.
+#
+# `src/lib.rs` carries `#![cfg_attr(not(feature = "profile"), forbid(unsafe_code))]`,
+# so the SHIPPED build forbids unsafe and the profiler build allows the one thing
+# it needs (`_rdtsc`, which has no safe wrapper). An unconditional forbid in this
+# manifest overrides that and makes `--features profile` un-buildable, which is
+# how this was found: adding a copy census could not compile.
+#
+# Everything else in `[workspace.lints]` is mirrored here by hand, because Cargo
+# cannot merge an inherited `[lints]` with a local override. Keep them in step.
+[lints.rust]
+unsafe_op_in_unsafe_fn = "deny"
+unused_must_use = "deny"
+
+[lints.clippy]
+unwrap_used = "deny"
+expect_used = "deny"
+panic = "deny"
+undocumented_unsafe_blocks = "warn"
+too_many_arguments = "allow"
+needless_range_loop = "allow"
+type_complexity = "allow"
+drop_non_drop = "allow"
+doc_lazy_continuation = "allow"
+empty_line_after_outer_attr = "allow"
+empty_line_after_doc_comments = "allow"
+box_collection = "allow"
+declare_interior_mutable_const = "allow"
+borrow_interior_mutable_const = "allow"
+field_reassign_with_default = "allow"
+multiple_unsafe_ops_per_block = "allow"
+manual_is_multiple_of = "allow"
+manual_div_ceil = "allow"
+missing_transmute_annotations = "allow"
+vec_box = "allow"
+doc_overindented_list_items = "allow"
