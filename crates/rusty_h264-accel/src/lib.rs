@@ -63,6 +63,8 @@ pub use transform_quant::{dct_four_t4, idct_four_t4_rec, quant_four_4x4};
 pub use transform_quant::{
     dct_four_t4_scalar, idct_four_t4_rec_scalar, quant_four_4x4_scalar, tq_scalar_forced,
 };
+mod grow_plane;
+pub use grow_plane::{GrowPlane, PlaneWriter};
 mod intra_pred;
 pub use intra_pred::{chroma8x8_pred, i16x16_luma_pred};
 pub use satd_sad::{

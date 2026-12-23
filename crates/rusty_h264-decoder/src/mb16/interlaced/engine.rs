@@ -301,26 +301,23 @@ impl Engine<u8> {
         for (id, r) in refs.iter().enumerate() {
             let id = id as i32;
             let pic = Pic::new(id, r.cw, r.ch, [8; 2]);
-            let planes = match r.frozen.get() {
-                Some(f) => [f.py.clone(), f.pu.clone(), f.pv.clone()],
-                None => [r.py.clone(), r.pu.clone(), r.pv.clone()],
-            };
+            let planes = [r.luma_guard(r.ch), r.chroma_guard(0, r.ch), r.chroma_guard(1, r.ch)].map(<[u8]>::to_vec);
             let _ = pic.views[FRM].set(Planes(planes));
             let _ = pic.grids[FRM].set(adopt_grid(r, refs));
-            let poc = r.pic_poc();
+            let poc = r.poc;
             let pocs = field_pocs
                 .iter()
                 .rev()
-                .find(|(n, p, _)| *n == r.fn_num() && *p == poc)
+                .find(|(n, p, _)| *n == r.frame_num && *p == poc)
                 .map_or([poc; 2], |f| f.2);
-            let long = r.is_long_term();
+            let long = r.long_term;
             e.dpb.push(Entry {
                 pic: Arc::new(pic),
-                frame_num: r.fn_num(),
+                frame_num: r.frame_num,
                 pocs,
                 short: if long { 0 } else { 3 },
                 long: if long { 3 } else { 0 },
-                long_idx: r.lt_idx(),
+                long_idx: r.long_term_idx,
             });
         }
         e.next_id = refs.len() as i32;
@@ -735,15 +732,16 @@ fn alternate<S: Sample>(frames: &[&Entry<S>], st: usize, long: bool) -> Vec<RefE
 fn adopt_grid(r: &crate::RefFrame, refs: &[crate::Ref]) -> Vec<Mb> {
     let (w, h) = (r.cw / 16, r.ch / 16);
     let mut grid = vec![Mb::NEW; w * h];
-    if r.w4 == 0 {
-        return grid;
-    }
-    let lists = [(&r.mv, &r.ref_idx), (&r.mv1, &r.ref_idx1)];
     for (i, m) in grid.iter_mut().enumerate() {
-        let (x, y) = (i % w * 4, i / w * 4);
+        let (motion, y0) = r.motion(i / w);
+        if motion.w4 == 0 {
+            return grid;
+        }
+        let lists = [(&motion.mv, &motion.ref_idx), (&motion.mv1, &motion.ref_idx1)];
+        let (x, y) = (i % w * 4, i / w * 4 - y0);
         for (l, (mv, idx)) in lists.into_iter().enumerate() {
             for b in 0..16 {
-                let at = (y + b / 4) * r.w4 + x + b % 4;
+                let at = (y + b / 4) * motion.w4 + x + b % 4;
                 let (Some(v), Some(&n)) = (mv.get(at), idx.get(at)) else {
                     continue;
                 };
@@ -751,8 +749,8 @@ fn adopt_grid(r: &crate::RefFrame, refs: &[crate::Ref]) -> Vec<Mb> {
                 m.ref_idx[l][quad(b)] = n;
                 let poc = usize::try_from(n)
                     .ok()
-                    .and_then(|n| r.poc_luts.at(i)?.get(l)?.get(n).copied());
-                let id = poc.and_then(|p| refs.iter().position(|r| r.pic_poc() == p));
+                    .and_then(|n| motion.poc_luts.at(i)?.get(l)?.get(n).copied());
+                let id = poc.and_then(|p| refs.iter().position(|r| r.poc == p));
                 m.rid[l][quad(b)] = id.map_or(-1, |id| id as i32 * 4 + 3);
             }
         }

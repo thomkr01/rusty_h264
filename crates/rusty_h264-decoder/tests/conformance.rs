@@ -13,10 +13,14 @@
 //!
 //! x264 made the streams; what no encoder emits (per-slice filter parameters,
 //! List 1 co-located motion, the marking operations) was edited into the CAVLC
-//! slice headers. The last six are x264 streams too, four of them with headers
+//! slice headers. From `mbaff_cabac` to `cr_qp` they are x264 streams too, four of them with headers
 //! rewritten by `bench/rewrite_headers.py`: nothing at hand encodes field pictures.
 
+#[cfg(feature = "std")]
+use rusty_h264_common::nal::split_annex_b;
 use rusty_h264_common::YuvFrame;
+#[cfg(feature = "std")]
+use rusty_h264_decoder::StreamDecoder;
 use rusty_h264_decoder::{au_is_idr, split_access_units, Decoder};
 
 struct Vector {
@@ -107,6 +111,11 @@ const VECTORS: &[Vector] = &[
         stream: include_bytes!("../../../tests/conformance_data/cr_qp.264"),
         yuv: 0x3fcf85517478cc0b,
     },
+    Vector {
+        name: "above_picture", // blocks predicted from far above the picture
+        stream: include_bytes!("../../../tests/conformance_data/above_picture.264"),
+        yuv: 0x741a40d36d38694a,
+    },
 ];
 
 fn fnv1a(frames: &[YuvFrame]) -> u64 {
@@ -138,6 +147,80 @@ fn whole_stream_threaded() {
     check("4 threads", |s| {
         Decoder::new().decode_stream_threaded(s, 4).expect("decode")
     });
+}
+
+/// NAL units as a player hands them over.
+#[cfg(feature = "std")]
+#[test]
+fn stream_on_threads() {
+    for threads in [1, 3, 8] {
+        check(&format!("a stream on {threads} threads"), |s| {
+            let mut dec = StreamDecoder::new(threads, 16);
+            let mut out = Vec::new();
+            for nal in split_annex_b(s) {
+                for f in dec.decode_nal(nal).expect("decode") {
+                    out.push(f.clone());
+                    dec.recycle_frame(f);
+                }
+            }
+            out.extend(dec.flush());
+            assert_eq!(dec.take_error(), None);
+            out
+        });
+    }
+}
+
+/// A damaged picture ends neither the stream nor the program, and gives the same
+/// pictures however many threads there are.
+#[cfg(feature = "std")]
+#[test]
+fn damaged_stream_on_threads() {
+    let decode = |s: &[u8], threads| {
+        let mut dec = StreamDecoder::new(threads, 16);
+        let mut out = Vec::new();
+        for nal in split_annex_b(s) {
+            out.extend(dec.decode_nal(nal).unwrap_or_default());
+        }
+        out.extend(dec.flush());
+        fnv1a(&out)
+    };
+    for v in VECTORS {
+        for k in 1..8 {
+            let mut s = v.stream.to_vec();
+            let at = s.len() * k / 8;
+            s[at..].iter_mut().take(3).for_each(|b| *b ^= 0x55);
+            assert_eq!(decode(&s, 1), decode(&s, 5), "{} damaged at {at}", v.name);
+        }
+    }
+}
+
+/// NAL units get lost. A picture without one of its slices is an error.
+#[cfg(feature = "std")]
+#[test]
+fn lost_units_on_threads() {
+    let decode = |nals: &[&[u8]], lost: usize, threads| {
+        let mut dec = StreamDecoder::new(threads, 16);
+        let mut out = Vec::new();
+        for (_, nal) in nals.iter().enumerate().filter(|(i, _)| *i != lost) {
+            for f in dec.decode_nal(nal).unwrap_or_default() {
+                out.push(f.clone());
+                dec.recycle_frame(f);
+            }
+        }
+        out.extend(dec.flush());
+        (fnv1a(&out), dec.take_error())
+    };
+    for v in VECTORS {
+        let nals = split_annex_b(v.stream);
+        for lost in (0..nals.len()).step_by(nals.len() / 8 + 1) {
+            assert_eq!(decode(&nals, lost, 1), decode(&nals, lost, 5), "{} without {lost}", v.name);
+        }
+        if v.name == "midrow_slices" {
+            // Its last unit is the last slice of a picture, the one before it a slice too.
+            let (last, middle) = (nals.len() - 1, nals.len() - 2);
+            assert!(decode(&nals, last, 5).1.is_some() && decode(&nals, middle, 5).1.is_some());
+        }
+    }
 }
 
 /// The way an application drives the decoder: one access unit at a time, every

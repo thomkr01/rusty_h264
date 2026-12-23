@@ -91,14 +91,6 @@ fn main() {
             fthreads = v.parse().expect("fthreads=N");
             std::env::set_var("RS_H264_FRAME_THREADS", v);
         }
-        if let Some(v) = a.strip_prefix("rowprog=") {
-            // rowprog=1 = Phase B early-start; default (unset/0) = Phase A barrier.
-            std::env::set_var("RS_H264_ROW_PROGRESS", v);
-        }
-        if let Some(v) = a.strip_prefix("rowpub=") {
-            // rowpub=1 = incremental strip publish (experimental); default off.
-            std::env::set_var("RS_H264_ROW_PUB", v);
-        }
         if a == "rowhook=eager" {
             std::env::set_var("RS_H264_ROWHOOK_EAGER", "1");
         }

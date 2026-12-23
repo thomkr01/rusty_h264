@@ -21,13 +21,14 @@ nothing else opts out.
 
 ## What the `unsafe` is FOR
 
-One thing only: **calling SIMD intrinsics behind a runtime feature check.**
+**Calling SIMD intrinsics behind a runtime feature check**, and one buffer that
+threads share (`grow_plane.rs`, below).
 Every `unsafe fn` here is a `#[target_feature]` kernel; every `unsafe` block is
-either a call to one of those or an intrinsic call inside one. There is no raw
-pointer arithmetic on heap data, no `transmute` of a lifetime, no manual
-`Send`/`Sync` (0 across the whole workspace), and no `static mut` (also 0).
+either a call to one of those or an intrinsic call inside one. Outside
+`grow_plane.rs` there is no raw pointer arithmetic on heap data and no manual
+`Send`/`Sync`. There is no `transmute` of a lifetime and no `static mut`.
 
-The safety obligation is therefore always the same two-part one:
+The safety obligation of a kernel is therefore always the same two-part one:
 
 1. **The target feature is present.** Established by `is_x86_feature_detected!`
    in the safe dispatcher immediately above the call, never assumed.
@@ -40,12 +41,25 @@ Each block states which of these it is relying on. As of this audit **every**
 `clippy::undocumented_unsafe_blocks` is wired into the workspace lint policy so
 a new one without a comment fails the build.
 
+## The shared buffer
+
+`GrowPlane` holds a plane of a reference picture that other threads read while its
+lower rows are still decoded. It has the one manual `Sync` of the workspace. It is
+sound because of two rules, which the types enforce:
+
+1. **Readers get only the final part**, `[0, ready)`. `ready` only grows, and
+   nobody writes below it.
+2. **There is one writer.** `PlaneWriter` can't be cloned, and `append` takes
+   `&mut self`. A buffer is filled again only through `Arc::get_mut`, so when
+   nobody else holds it.
+
 ## Inventory
 
 | file | `unsafe fn` | `unsafe {}` | `// SAFETY:` | `#[target_feature]` |
 |---|--:|--:|--:|--:|
 | `chroma_mc.rs` | 4 | 4 | 4 | 2 |
 | `deblock_simd.rs` | 46 | 2 | 2 | 4 |
+| `grow_plane.rs` | 0 | 3 | 3 | 0 |
 | `hpel.rs` | 2 | 2 | 2 | 2 |
 | `idct4x4.rs` | 16 | 7 | 7 | 2 |
 | `luma_mc.rs` | 42 | 26 | 26 | 26 |
@@ -54,7 +68,7 @@ a new one without a comment fails the build.
 | `satd_sad.rs` | 13 | 4 | 4 | 8 |
 | `transform_quant.rs` | 19 | 12 | 9 | 0 |
 | `x86_asm.rs` | 6 | 12 | 12 | 6 |
-| **total** | **161** | **75** | **73** | **62** |
+| **total** | **161** | **78** | **76** | **62** |
 
 `cargo geiger` (2026-09-07): **160/160** unsafe functions and **5,609/5,611**
 unsafe expressions, i.e. essentially the whole crate — which is the intended

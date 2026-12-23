@@ -38,11 +38,15 @@
 //!
 //! For streaming use, the lower-level [`Decoder::decode`] returns one picture per
 //! access unit in decode order (pair it with [`Decoder::last_poc`] to reorder).
+//! `StreamDecoder` takes NAL units, uses several threads and returns pictures in
+//! display order.
 
 #![cfg_attr(not(feature = "std"), no_std)]
 
 pub use rusty_h264_common::{ChromaFormat, NalUnit, NalUnitType, Profile, YuvFrame, YuvPlanes};
 pub use rusty_h264_decoder::{DecodeError, Decoder, Decoder16, YuvFrame16};
+#[cfg(feature = "std")]
+pub use rusty_h264_decoder::StreamDecoder;
 pub use rusty_h264_encoder::bitacct;
 #[cfg(feature = "prometheus-telemetry")]
 pub use rusty_h264_encoder::prometheus_telemetry;

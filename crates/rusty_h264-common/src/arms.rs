@@ -155,8 +155,6 @@ const KNOB_CLASS: &[(&str, &str)] = &[
         "RS_H264_ROWHOOK_EAGER",
         "=1 restores the per-MB row-hook body (A/B)",
     ),
-    ("RS_H264_ROW_PROGRESS", "frame-MT row progress publishing"),
-    ("RS_H264_ROW_PUB", "frame-MT row publishing arm"),
     ("RS_H264_FRAME_THREADS", "frame-MT worker count"),
     (
         "RS_H264_DIRECT_MEMO",

@@ -37,8 +37,7 @@ extern crate std;
 // ---------------------------------------------------------------------------
 // `no_std` shims (see rusty_h264-common for the knob and once-cell shims this
 // crate reuses). Without `std` there is no environment, no stderr and no
-// second thread: a knob reads as unset, a print is a no-op, and the
-// cross-thread progress machinery below collapses to single-thread cells.
+// second thread: a knob reads as unset and a print is a no-op.
 // Defined before the modules so the macros are in textual scope.
 // ---------------------------------------------------------------------------
 
@@ -55,72 +54,32 @@ macro_rules! println {
         let _ = ::core::format_args!($($t)*);
     }};
 }
-/// `thread_local!` without threads: each `NAME.with(|v| ..)` builds the value
-/// fresh (the encoder's polyfill, verbatim).
-#[cfg(not(feature = "std"))]
-macro_rules! thread_local {
-    () => {};
-    ($(#[$m:meta])* $vis:vis static $name:ident: $ty:ty = const { $init:expr }; $($rest:tt)*) => {
-        $(#[$m])* #[allow(non_camel_case_types)] $vis struct $name;
-        impl $name {
-            #[allow(dead_code)]
-            pub fn with<R>(&self, f: impl FnOnce(&$ty) -> R) -> R {
-                let v: $ty = $init;
-                f(&v)
-            }
-        }
-        thread_local!($($rest)*);
-    };
-    ($(#[$m:meta])* $vis:vis static $name:ident: $ty:ty = $init:expr; $($rest:tt)*) => {
-        $(#[$m])* #[allow(non_camel_case_types)] $vis struct $name;
-        impl $name {
-            #[allow(dead_code)]
-            pub fn with<R>(&self, f: impl FnOnce(&$ty) -> R) -> R {
-                let v: $ty = $init;
-                f(&v)
-            }
-        }
-        thread_local!($($rest)*);
-    };
-}
 
-/// The synchronisation vocabulary the frame-MT progress machinery uses, on
-/// both sides of the ladder. With `std` these are the real `std::sync` types.
-/// Without it there is exactly one thread, so a lock is a `RefCell` (a
-/// re-entrant borrow would be a bug either way and panics the same), a
-/// condition variable never has anyone to wait for, and the worker channels
-/// are placeholder types that are never constructed — the EDC worker and the
-/// frame pool live behind `std`, so nothing sends.
+/// The synchronisation vocabulary of the worker threads, on both sides of the
+/// ladder. With `std` these are the real `std::sync` types. Without it there is
+/// exactly one thread, and the worker channels are placeholder types that are
+/// never constructed — the EDC worker and the frame pool live behind `std`, so
+/// nothing sends.
 pub(crate) mod sync {
     #[cfg(not(feature = "std"))]
     pub use core::cell::OnceCell as Once;
-    /// The write-once cell for a reference frame's frozen planes: the `std`
-    /// `OnceLock` (frame threads share reference frames), a plain `OnceCell`
+    /// A write-once cell: the `std` `OnceLock` (frame threads share reference frames), a plain `OnceCell`
     /// without it (one thread, nothing to be `Sync` for). Both have the
     /// `take(&mut self)` the recycling path uses; the common crate's shim is
     /// for statics and has not.
     #[cfg(feature = "std")]
     pub use std::sync::OnceLock as Once;
     #[cfg(feature = "std")]
-    pub use std::sync::{mpsc, Arc, Condvar, Mutex, RwLock, RwLockReadGuard};
-    #[cfg(feature = "std")]
-    pub fn yield_now() {
-        std::thread::yield_now();
-    }
-
+    pub use std::sync::{mpsc, Arc, Condvar, Mutex};
     #[cfg(not(feature = "std"))]
     pub use alloc::sync::Arc;
-    #[cfg(not(feature = "std"))]
-    pub fn yield_now() {
-        core::hint::spin_loop();
-    }
     #[cfg(not(feature = "std"))]
     pub use single::*;
 
     /// POISON-TOLERANT LOCK ACCESS — the reason this crate has no `.unwrap()`
     /// on a lock anywhere.
     ///
-    /// `RwLock::read()` fails for exactly one reason: some other thread panicked
+    /// `Mutex::lock()` fails for exactly one reason: some other thread panicked
     /// while holding the lock. The stock idiom is `.unwrap()`, which turns that
     /// into a SECOND panic, in a thread that did nothing wrong. For a decoder
     /// eating attacker-controlled bytes that is the wrong trade twice over:
@@ -133,28 +92,10 @@ pub(crate) mod sync {
     ///   denial-of-service out of a decode artefact.
     ///
     /// So every lock is taken with `into_inner()`, which recovers the guard and
-    /// carries on. The `no_std` shims cannot be poisoned at all (one thread,
-    /// `RefCell`), and mirror these names so call sites are identical.
+    /// carries on.
     #[cfg(feature = "std")]
     mod poison_free {
-        use std::sync::{
-            Condvar, Mutex, MutexGuard, RwLock, RwLockReadGuard, RwLockWriteGuard,
-        };
-
-        pub trait LockPf<T: ?Sized> {
-            fn read_pf(&self) -> RwLockReadGuard<'_, T>;
-            fn write_pf(&self) -> RwLockWriteGuard<'_, T>;
-        }
-        impl<T: ?Sized> LockPf<T> for RwLock<T> {
-            #[inline]
-            fn read_pf(&self) -> RwLockReadGuard<'_, T> {
-                self.read().unwrap_or_else(|e| e.into_inner())
-            }
-            #[inline]
-            fn write_pf(&self) -> RwLockWriteGuard<'_, T> {
-                self.write().unwrap_or_else(|e| e.into_inner())
-            }
-        }
+        use std::sync::{Condvar, Mutex, MutexGuard};
 
         pub trait MutexPf<T: ?Sized> {
             fn lock_pf(&self) -> MutexGuard<'_, T>;
@@ -177,93 +118,11 @@ pub(crate) mod sync {
         }
     }
 
-    #[cfg(not(feature = "std"))]
-    mod poison_free {
-        use super::single::{Condvar, Mutex, RwLock};
-        use core::cell::{Ref, RefMut};
-
-        pub trait LockPf<T> {
-            fn read_pf(&self) -> Ref<'_, T>;
-            fn write_pf(&self) -> RefMut<'_, T>;
-        }
-        impl<T> LockPf<T> for RwLock<T> {
-            #[inline]
-            fn read_pf(&self) -> Ref<'_, T> {
-                // The shim is a `RefCell` on one thread: `read` cannot fail.
-                self.read().unwrap_or_else(|()| unreachable!())
-            }
-            #[inline]
-            fn write_pf(&self) -> RefMut<'_, T> {
-                self.write().unwrap_or_else(|()| unreachable!())
-            }
-        }
-
-        pub trait MutexPf<T> {
-            fn lock_pf(&self) -> RefMut<'_, T>;
-        }
-        impl<T> MutexPf<T> for Mutex<T> {
-            #[inline]
-            fn lock_pf(&self) -> RefMut<'_, T> {
-                self.lock().unwrap_or_else(|()| unreachable!())
-            }
-        }
-
-        pub trait CondvarPf {
-            fn wait_pf<'a, T>(&self, g: RefMut<'a, T>) -> RefMut<'a, T>;
-        }
-        impl CondvarPf for Condvar {
-            #[inline]
-            fn wait_pf<'a, T>(&self, g: RefMut<'a, T>) -> RefMut<'a, T> {
-                self.wait(g).unwrap_or_else(|()| unreachable!())
-            }
-        }
-    }
-
-    pub use poison_free::{CondvarPf, LockPf, MutexPf};
+    #[cfg(feature = "std")]
+    pub use poison_free::{CondvarPf, MutexPf};
 
     #[cfg(not(feature = "std"))]
     mod single {
-        use core::cell::{Ref, RefCell, RefMut};
-
-        #[derive(Debug, Default)]
-        pub struct RwLock<T>(RefCell<T>);
-        pub type RwLockReadGuard<'a, T> = Ref<'a, T>;
-        impl<T> RwLock<T> {
-            pub const fn new(v: T) -> Self {
-                RwLock(RefCell::new(v))
-            }
-            pub fn read(&self) -> Result<Ref<'_, T>, ()> {
-                Ok(self.0.borrow())
-            }
-            pub fn write(&self) -> Result<RefMut<'_, T>, ()> {
-                Ok(self.0.borrow_mut())
-            }
-        }
-
-        #[derive(Debug, Default)]
-        pub struct Mutex<T>(RefCell<T>);
-        impl<T> Mutex<T> {
-            pub const fn new(v: T) -> Self {
-                Mutex(RefCell::new(v))
-            }
-            pub fn lock(&self) -> Result<RefMut<'_, T>, ()> {
-                Ok(self.0.borrow_mut())
-            }
-        }
-
-        #[derive(Debug, Default)]
-        pub struct Condvar;
-        impl Condvar {
-            pub const fn new() -> Self {
-                Condvar
-            }
-            pub fn wait<'a, T>(&self, g: RefMut<'a, T>) -> Result<RefMut<'a, T>, ()> {
-                Ok(g)
-            }
-            pub fn notify_all(&self) {}
-            pub fn notify_one(&self) {}
-        }
-
         /// Channel placeholders: never constructed without `std` (the only
         /// constructors sit inside the `std`-gated worker tails), so their
         /// methods are unreachable by construction.
@@ -307,6 +166,29 @@ pub use cabac::bin_census;
 mod frame_mt;
 mod mb16;
 mod params;
+#[cfg(feature = "std")]
+mod rows;
+/// Without `std` there is one thread, and no picture is read before it is complete.
+#[cfg(not(feature = "std"))]
+mod rows {
+    #[derive(Debug)]
+    pub(crate) enum SharedPic {}
+    impl SharedPic {
+        pub fn plane(&self, _: usize, _: usize) -> &[u8] {
+            match *self {}
+        }
+        pub fn motion(&self, _: usize) -> &crate::Motion {
+            match *self {}
+        }
+    }
+    #[inline]
+    pub(crate) fn rows_read(_: usize, _: usize, _: i32) -> usize {
+        0
+    }
+}
+#[cfg(feature = "std")]
+pub use frame_mt::StreamDecoder;
+use rows::rows_read;
 
 pub use mb16::interlaced::deep::{Decoder16, YuvFrame16};
 pub use mb16::MvField;
@@ -324,27 +206,6 @@ pub(crate) fn frame_threads() -> usize {
 #[cfg(not(feature = "std"))]
 pub(crate) fn frame_threads() -> usize {
     1
-}
-
-/// Frame-MT Phase B row publishing; never without `std` (one thread).
-#[cfg(feature = "std")]
-pub(crate) fn row_publish_on() -> bool {
-    frame_mt::row_publish_on()
-}
-/// Frame-MT Phase B row publishing; never without `std` (one thread).
-#[cfg(not(feature = "std"))]
-pub(crate) fn row_publish_on() -> bool {
-    false
-}
-/// Frame-MT Phase B row-progress waits; never without `std` (one thread).
-#[cfg(feature = "std")]
-pub(crate) fn row_progress_on() -> bool {
-    frame_mt::row_progress_on()
-}
-/// Frame-MT Phase B row-progress waits; never without `std` (one thread).
-#[cfg(not(feature = "std"))]
-pub(crate) fn row_progress_on() -> bool {
-    false
 }
 
 /// Print the E2 worker-seam counters (D7) if `RS_H264_EDC_STATS` is set.
@@ -385,7 +246,6 @@ pub mod cabac_test {
 
 #[allow(unused_imports)]
 use alloc::borrow::ToOwned;
-use crate::sync::{CondvarPf, LockPf, MutexPf};
 #[allow(unused_imports)]
 use alloc::boxed::Box;
 #[allow(unused_imports)]
@@ -451,8 +311,7 @@ impl core::error::Error for DecodeError {}
 /// mutation site (MMCO long-term marking).
 pub(crate) type Ref = crate::sync::Arc<RefFrame>;
 
-#[derive(Debug, Default)]
-#[allow(dead_code)]
+#[derive(Debug, Clone, Default)]
 pub(crate) struct RefFrame {
     /// EDGE-PADDED planes (openh264 `ExpandPicture`): built ONCE per reference
     /// frame so motion compensation reads them in place — the per-MC-call
@@ -464,22 +323,24 @@ pub(crate) struct RefFrame {
     pub pv: Vec<u8>,
     pub cw: usize,
     pub ch: usize,
-    /// Frame-MT Phase B: luma rows whose reconstruction (+row deblock when
-    /// enabled) is visible to other threads' MC. Phase A publishes `ch` (fully
-    /// ready) when the picture commits. `0` means not yet usable.
-    pub ready_rows: core::sync::atomic::AtomicUsize,
-    /// Phase B concurrent planes. When set, producers publish filtered rows into
-    /// these locks and consumers wait on [`Self::ready_rows`] then read here;
-    /// [`Self::py`]/[`Self::pu`]/[`Self::pv`] stay unused until commit copies
-    /// them out (serial / Phase A leave this `None` — zero lock tax on 1T).
-    pub live: Option<crate::sync::Arc<LivePlanes>>,
-    /// After picture finalize: lock-free planes for steady-state DPB MC.
-    /// Preferred over [`Self::live`] / empty [`Self::py`] once set.
-    pub frozen: crate::sync::Once<FrozenPlanes>,
+    /// A picture another thread may still be decoding. Its samples and motion are
+    /// here, and `py`/`pu`/`pv` and `motion` stay empty.
+    pub shared: Option<crate::sync::Arc<rows::SharedPic>>,
     /// `frame_num` of the picture, for PicNum-based reference-list reordering.
     pub frame_num: u32,
     /// `PicOrderCnt` of the picture, for B-slice reference-list ordering.
     pub poc: i32,
+    motion: Motion,
+    /// Long-term reference state. Long-term refs sit after short-term ones in
+    /// `RefPicList0` (ordered by `long_term_idx` ascending) and survive the
+    /// sliding window until explicitly unmarked (spec §8.2.4).
+    pub long_term: bool,
+    pub long_term_idx: u32,
+}
+
+/// The motion of a reference picture, for direct prediction.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct Motion {
     /// Per-4×4-block List-0 motion field (motion vector + reference index, `-1`
     /// for intra), and the block-grid width. Read as the *co-located* picture's
     /// motion for B-slice direct prediction (`colZeroFlag`, temporal direct).
@@ -516,11 +377,18 @@ pub(crate) struct RefFrame {
     /// desynchronise from anything.
     pub poc_luts: PocLuts,
     pub w4: usize,
-    /// Long-term reference state. Long-term refs sit after short-term ones in
-    /// `RefPicList0` (ordered by `long_term_idx` ascending) and survive the
-    /// sliding window until explicitly unmarked (spec §8.2.4).
-    pub long_term: bool,
-    pub long_term_idx: u32,
+}
+
+impl Motion {
+    /// No motion: every block reads as intra.
+    pub const NONE: Self = Self {
+        mv: Vec::new(),
+        ref_idx: Vec::new(),
+        mv1: Vec::new(),
+        ref_idx1: Vec::new(),
+        poc_luts: PocLuts::One([[i32::MIN; 32]; 2]),
+        w4: 0,
+    };
 }
 
 /// `[RefPicList0, RefPicList1]` POCs of a decoded picture, `i32::MIN` past a
@@ -592,396 +460,38 @@ fn col_list((mv, refs): MotionGrid, lut: &[i32; 32], idx: usize) -> Option<((i16
     (poc != i32::MIN).then_some((*mv.get(idx)?, poc))
 }
 
-impl Clone for RefFrame {
-    fn clone(&self) -> Self {
-        use core::sync::atomic::Ordering::Relaxed;
-        let frozen = crate::sync::Once::new();
-        if let Some(p) = self.frozen.get() {
-            let _ = frozen.set(p.clone());
-        }
-        Self {
-            py: self.py.clone(),
-            pu: self.pu.clone(),
-            pv: self.pv.clone(),
-            cw: self.cw,
-            ch: self.ch,
-            ready_rows: core::sync::atomic::AtomicUsize::new(self.ready_rows.load(Relaxed)),
-            live: self.live.clone(),
-            frozen,
-            frame_num: self.frame_num,
-            poc: self.poc,
-            mv: self.mv.clone(),
-            ref_idx: self.ref_idx.clone(),
-            mv1: self.mv1.clone(),
-            ref_idx1: self.ref_idx1.clone(),
-            poc_luts: self.poc_luts.clone(),
-            w4: self.w4,
-            long_term: self.long_term,
-            long_term_idx: self.long_term_idx,
-        }
-    }
-}
-
 /// Luma / chroma pad of every [`RefFrame`] plane. Luma 16 serves MVs overshooting
 /// the picture by up to ~14 px in place (chroma: half that, matching); wilder MVs
 /// take `mc_*_padded`'s clamped-halo fallback — correct, just slower.
 pub(crate) const LPAD: usize = 16;
 pub(crate) const CPAD: usize = 8;
 
-thread_local! {
-    /// Per-thread MB-row MC watermark (`rows_needed_for_mb`). `usize::MAX` = unset.
-    static MC_ROW_NEED: core::cell::Cell<usize> = const { core::cell::Cell::new(usize::MAX) };
-}
-
-/// Lock-free padded planes after a Phase B progress slot is finalized.
-#[derive(Debug, Clone)]
-pub(crate) struct FrozenPlanes {
-    pub py: Vec<u8>,
-    pub pu: Vec<u8>,
-    pub pv: Vec<u8>,
-}
-
-/// Concurrent padded planes + metadata for frame-MT Phase B (row-progress).
-#[derive(Debug)]
-pub(crate) struct LivePlanes {
-    pub py: crate::sync::RwLock<Vec<u8>>,
-    pub pu: crate::sync::RwLock<Vec<u8>>,
-    pub pv: crate::sync::RwLock<Vec<u8>>,
-    /// Identity + coloc motion; written at submit (fn/poc) and finalize (mv).
-    pub meta: crate::sync::RwLock<LiveMeta>,
-    /// Park consumers until [`RefFrame::ready_rows`] advances (no spin tax).
-    pub wait: crate::sync::Mutex<()>,
-    pub cv: crate::sync::Condvar,
-}
-
-#[derive(Debug, Clone, Default)]
-pub(crate) struct LiveMeta {
-    pub frame_num: u32,
-    pub poc: i32,
-    pub long_term: bool,
-    pub long_term_idx: u32,
-    /// Narrowed with the grid it mirrors (see `FrameDecoder::mv_y`).
-    pub mv: Vec<(i16, i16)>,
-    /// Narrowed with the grid it mirrors (a `ref_idx` is -1..31; see
-    /// `FrameDecoder::ref_idx_y`).
-    pub ref_idx: Vec<i8>,
-    pub mv1: Vec<(i16, i16)>,
-    pub ref_idx1: Vec<i8>,
-    pub poc_luts: PocLuts,
-    pub w4: usize,
-    /// True once finalize has published coloc motion (temporal direct may read).
-    pub motion_ready: bool,
-}
-
-/// Guard over a luma/chroma plane (borrowed or Phase B live lock).
-pub(crate) enum PlaneGuard<'a> {
-    Borrowed(&'a [u8]),
-    Locked(crate::sync::RwLockReadGuard<'a, Vec<u8>>),
-}
-
-impl core::ops::Deref for PlaneGuard<'_> {
-    type Target = [u8];
-    fn deref(&self) -> &[u8] {
-        match self {
-            Self::Borrowed(s) => s,
-            Self::Locked(g) => g.as_slice(),
-        }
-    }
-}
-
 impl RefFrame {
-    /// Conservative luma rows needed before MC of MB row `mb_y` (MV overshoot pad).
+    /// Padded luma plane, complete down to picture row `rows` (see [`rows_read`]).
     #[inline]
-    pub(crate) fn rows_needed_for_mb(mb_y: usize, ch: usize) -> usize {
-        ((mb_y + 1) * 16 + LPAD).min(ch.max(1))
+    pub(crate) fn luma_guard(&self, rows: usize) -> &[u8] {
+        match &self.shared {
+            None => &self.py,
+            Some(pic) => pic.plane(0, rows),
+        }
     }
 
-    /// Publish the current MB-row MC watermark for this thread (parse or EDC worker).
-    /// [`Self::luma_guard`] / chroma take `min(caller_need, hint)` so legacy
-    /// `guard(ch)` call sites still early-start correctly under Phase B.
+    /// Padded chroma plane 0 or 1, complete down to that of LUMA row `rows`.
     #[inline]
-    pub(crate) fn set_mc_row_need(mb_y: usize, ch: usize) {
-        // 1T / Phase A: no in-flight watermarks. TLS write on every MC was a
-        // no-op consumer of the hint (guards still waited on ready_rows).
-        if !crate::row_progress_on() {
-            return;
+    pub(crate) fn chroma_guard(&self, plane: usize, rows: usize) -> &[u8] {
+        match &self.shared {
+            None if plane == 0 => &self.pu,
+            None => &self.pv,
+            Some(pic) => pic.plane(1 + plane, rows),
         }
-        MC_ROW_NEED.with(|c| c.set(Self::rows_needed_for_mb(mb_y, ch)));
     }
 
+    /// The motion of macroblock row `mb_y`, and the row of 4x4 blocks it starts at.
     #[inline]
-    fn effective_need(&self, need_rows: usize) -> usize {
-        let hint = MC_ROW_NEED.with(|c| c.get());
-        need_rows.min(hint).min(self.ch.max(1))
-    }
-
-    /// Luma plane for MC, waiting on Phase B row watermark when needed.
-    /// Prefers frozen / plain planes (no lock); only in-flight slots take `live`.
-    #[inline]
-    pub(crate) fn luma_guard(&self, need_rows: usize) -> PlaneGuard<'_> {
-        if self.live.is_none() {
-            // 1T / Phase A: planes are complete. Skip TLS + ready_rows.
-            if let Some(f) = self.frozen.get() {
-                return PlaneGuard::Borrowed(&f.py);
-            }
-            return PlaneGuard::Borrowed(&self.py);
-        }
-        let need = self.effective_need(need_rows);
-        self.wait_ready_rows(need);
-        if let Some(f) = self.frozen.get() {
-            return PlaneGuard::Borrowed(&f.py);
-        }
-        if !self.py.is_empty() {
-            return PlaneGuard::Borrowed(&self.py);
-        }
-        if let Some(live) = &self.live {
-            PlaneGuard::Locked(live.py.read_pf())
-        } else {
-            PlaneGuard::Borrowed(&self.py)
-        }
-    }
-
-    #[inline]
-    pub(crate) fn chroma_guard(&self, plane: usize, need_rows: usize) -> PlaneGuard<'_> {
-        if self.live.is_none() {
-            if let Some(f) = self.frozen.get() {
-                return if plane == 0 {
-                    PlaneGuard::Borrowed(&f.pu)
-                } else {
-                    PlaneGuard::Borrowed(&f.pv)
-                };
-            }
-            return if plane == 0 {
-                PlaneGuard::Borrowed(&self.pu)
-            } else {
-                PlaneGuard::Borrowed(&self.pv)
-            };
-        }
-        let need = self.effective_need(need_rows);
-        self.wait_ready_rows(need);
-        if let Some(f) = self.frozen.get() {
-            return if plane == 0 {
-                PlaneGuard::Borrowed(&f.pu)
-            } else {
-                PlaneGuard::Borrowed(&f.pv)
-            };
-        }
-        if !self.py.is_empty() {
-            return if plane == 0 {
-                PlaneGuard::Borrowed(&self.pu)
-            } else {
-                PlaneGuard::Borrowed(&self.pv)
-            };
-        }
-        if let Some(live) = &self.live {
-            if plane == 0 {
-                PlaneGuard::Locked(live.pu.read_pf())
-            } else {
-                PlaneGuard::Locked(live.pv.read_pf())
-            }
-        } else if plane == 0 {
-            PlaneGuard::Borrowed(&self.pu)
-        } else {
-            PlaneGuard::Borrowed(&self.pv)
-        }
-    }
-    pub(crate) fn new_progress_slot(cw: usize, ch: usize, b_possible: bool, mb_w: usize) -> Ref {
-        let (lpw, lph) = (cw + 2 * LPAD, ch + 2 * LPAD);
-        let (cpw, cph) = (cw / 2 + 2 * CPAD, ch / 2 + 2 * CPAD);
-        let w4 = if b_possible { mb_w * 4 } else { 0 };
-        let n4 = if b_possible {
-            mb_w * 4 * (ch / 16) * 4
-        } else {
-            0
-        };
-        // PRICED: this allocates the four motion grids TWICE -- once inside
-        // LiveMeta and once on the RefFrame itself -- zero-filled, before
-        // `as_reference_pooled` replaces them with the real ones. Count it
-        // before assuming it matters: the frame-MT progress slot may not fire
-        // on the single-threaded path at all.
-        crate::mb16::cpystat::note(
-            &crate::mb16::cpystat::PROGRESS_SLOT,
-            2 * (n4 * core::mem::size_of::<(i32, i32)>() * 2 + n4 * 2),
-        );
-        // Fat live planes only when strip-publishing; otherwise meta+CV only
-        // (MC parks until finalize freezes lock-free planes).
-        let (py, pu, pv) = if crate::row_publish_on() {
-            (vec![0; lpw * lph], vec![0; cpw * cph], vec![0; cpw * cph])
-        } else {
-            (Vec::new(), Vec::new(), Vec::new())
-        };
-        crate::sync::Arc::new(RefFrame {
-            py: Vec::new(),
-            pu: Vec::new(),
-            pv: Vec::new(),
-            cw,
-            ch,
-            ready_rows: core::sync::atomic::AtomicUsize::new(0),
-            live: Some(crate::sync::Arc::new(LivePlanes {
-                py: crate::sync::RwLock::new(py),
-                pu: crate::sync::RwLock::new(pu),
-                pv: crate::sync::RwLock::new(pv),
-                meta: crate::sync::RwLock::new(LiveMeta {
-                    mv: vec![(0, 0); n4],
-                    ref_idx: vec![-1; n4],
-                    mv1: vec![(0, 0); n4],
-                    ref_idx1: vec![-1; n4],
-                    poc_luts: PocLuts::default(),
-                    w4,
-                    ..LiveMeta::default()
-                }),
-                wait: crate::sync::Mutex::new(()),
-                cv: crate::sync::Condvar::new(),
-            })),
-            frozen: crate::sync::Once::new(),
-            frame_num: 0,
-            poc: 0,
-            mv: vec![(0, 0); n4],
-            ref_idx: vec![-1; n4],
-            mv1: vec![(0, 0); n4],
-            ref_idx1: vec![-1; n4],
-            poc_luts: PocLuts::default(),
-            w4,
-            long_term: false,
-            long_term_idx: 0,
-        })
-    }
-
-    /// Set identity while the progress Arc is still unique (submit thread).
-    pub(crate) fn init_progress_identity(slot: &mut Ref, frame_num: u32, poc: i32) {
-        if let Some(s) = crate::sync::Arc::get_mut(slot) {
-            s.frame_num = frame_num;
-            s.poc = poc;
-            if let Some(live) = &s.live {
-                let mut m = live.meta.write_pf();
-                m.frame_num = frame_num;
-                m.poc = poc;
-            }
-        }
-    }
-
-    #[inline]
-    pub(crate) fn fn_num(&self) -> u32 {
-        if let Some(live) = &self.live {
-            live.meta.read_pf().frame_num
-        } else {
-            self.frame_num
-        }
-    }
-
-    #[inline]
-    pub(crate) fn pic_poc(&self) -> i32 {
-        if let Some(live) = &self.live {
-            live.meta.read_pf().poc
-        } else {
-            self.poc
-        }
-    }
-
-    #[inline]
-    pub(crate) fn is_long_term(&self) -> bool {
-        if let Some(live) = &self.live {
-            live.meta.read_pf().long_term
-        } else {
-            self.long_term
-        }
-    }
-
-    #[inline]
-    pub(crate) fn lt_idx(&self) -> u32 {
-        if let Some(live) = &self.live {
-            live.meta.read_pf().long_term_idx
-        } else {
-            self.long_term_idx
-        }
-    }
-
-    pub(crate) fn set_long_term_marks(&self, long_term: bool, idx: u32) {
-        if let Some(live) = &self.live {
-            let mut m = live.meta.write_pf();
-            m.long_term = long_term;
-            m.long_term_idx = idx;
-        }
-    }
-
-    pub(crate) fn set_frame_num_live(&self, frame_num: u32) {
-        if let Some(live) = &self.live {
-            live.meta.write_pf().frame_num = frame_num;
-        }
-    }
-
-    /// Wait until coloc motion is published (picture fully finalized).
-    pub(crate) fn wait_motion_ready(&self) {
-        if self.live.is_none() {
-            return;
-        }
-        if let Some(live) = &self.live {
-            if live.meta.read_pf().motion_ready {
-                return;
-            }
-        }
-        if let Some(live) = &self.live {
-            let mut g = live.wait.lock_pf();
-            while !live.meta.read_pf().motion_ready {
-                g = live.cv.wait_pf(g);
-            }
-        }
-    }
-
-    /// Mark this reference fully ready (Phase A commit / serial path).
-    #[inline]
-    pub fn mark_fully_ready(&self) {
-        if let Some(live) = &self.live {
-            let _g = live.wait.lock_pf();
-            self.ready_rows
-                .store(self.ch, core::sync::atomic::Ordering::Release);
-            live.cv.notify_all();
-        } else {
-            self.ready_rows
-                .store(self.ch, core::sync::atomic::Ordering::Release);
-        }
-    }
-
-    /// Frame-MT Phase B: publish that luma rows `[0, rows)` are MC-safe.
-    #[inline]
-    pub fn publish_ready_rows(&self, rows: usize) {
-        let r = rows.min(self.ch);
-        if let Some(live) = &self.live {
-            let _g = live.wait.lock_pf();
-            let prev = self
-                .ready_rows
-                .fetch_max(r, core::sync::atomic::Ordering::Release);
-            if r > prev {
-                live.cv.notify_all();
-            }
-        } else {
-            let _ = self
-                .ready_rows
-                .fetch_max(r, core::sync::atomic::Ordering::Release);
-        }
-    }
-
-    /// Block until at least `rows` luma rows are ready (Phase B). Phase A refs
-    /// are published fully ready, so this returns immediately.
-    #[inline]
-    pub fn wait_ready_rows(&self, rows: usize) {
-        use core::sync::atomic::Ordering::Acquire;
-        let need = rows.min(self.ch);
-        if need == 0 || self.ready_rows.load(Acquire) >= need {
-            return;
-        }
-        if self.frozen.get().is_some() {
-            return;
-        }
-        if let Some(live) = &self.live {
-            let mut g = live.wait.lock_pf();
-            while self.ready_rows.load(Acquire) < need {
-                g = live.cv.wait_pf(g);
-            }
-        } else {
-            while self.ready_rows.load(Acquire) < need {
-                crate::sync::yield_now();
-            }
+    pub(crate) fn motion(&self, mb_y: usize) -> (&Motion, usize) {
+        match &self.shared {
+            None => (&self.motion, 0),
+            Some(pic) => (pic.motion(mb_y), mb_y * 4),
         }
     }
 
@@ -1187,20 +697,10 @@ pub struct Decoder {
     /// `FrameDecoder` is consumed — while it lives it still holds `Arc` clones
     /// of its ref lists, so `Arc::try_unwrap` would fail at eviction time.
     retired: Vec<Ref>,
-    /// Frame-MT: when set, finalize does not apply DPB marking; the new ref is
-    /// stashed in [`Self::detached_ref`] for the scheduler to commit in order.
-    pub(crate) detach_dpb: bool,
-    /// Detached reference as `Arc` (Phase B progress slot or freshly wrapped).
-    pub(crate) detached_ref: Option<Ref>,
-    /// Phase B: pre-installed progress Arc filled during decode / finalize.
-    pub(crate) progress_slot: Option<Ref>,
-    detached_mmco: Vec<Mmco>,
-    detached_frame_num: u32,
-    detached_log2_max_frame_num: u32,
-    detached_max_refs: usize,
-    detached_idr_long_term: bool,
-    /// Frame-MT Phase B: publish row watermarks while decoding.
-    pub(crate) frame_mt_row_progress: bool,
+    /// Frame threads: where the next picture shows its rows. Such a picture does not
+    /// enter `refs`; the scheduler has done that.
+    #[cfg(feature = "std")]
+    pub(crate) writer: Option<rows::PicWriter>,
     /// The interlaced path, from the first picture that needs it to the next IDR
     /// picture that does not. Holds the references in that time.
     pub(crate) interlaced: Option<Box<mb16::interlaced::engine::Engine<u8>>>,
@@ -1433,7 +933,7 @@ impl Decoder {
     ///
     /// When `RS_H264_FRAME_THREADS` is set to N>1 (or the caller uses
     /// [`Decoder::decode_stream_threaded`]), pictures decode on a worker pool
-    /// under a full-reference barrier (campaign #1 Phase A). Measure with
+    /// (see [`StreamDecoder`]). Measure with
     /// `bench/pinmt.ps1` (WALL+CPU, multi-core mask) — not the 1T CPU race.
     pub fn decode_stream(&mut self, annex_b: &[u8]) -> Result<Vec<YuvFrame>, DecodeError> {
         #[cfg(feature = "std")]
@@ -1802,9 +1302,8 @@ impl Decoder {
             if let Some(w) = weights {
                 fd.set_weights(w);
             }
-            if let Some(slot) = self.progress_slot.clone() {
-                fd.set_progress_slot(slot);
-            }
+            #[cfg(feature = "std")]
+            fd.set_writer(self.writer.take());
             // A pending picture still here means the previous one never reached
             // total_mb and a new picture is now displacing it. That is a DECODER
             // desync, and dropping it silently is how the missing-B-slice-ref_idx
@@ -1830,14 +1329,7 @@ impl Decoder {
                 deblock,
                 filter_offset_a,
                 filter_offset_b,
-                // `Crop` counts in units of 2 luma rows; CropUnitY is 4 when field
-                // coding is permitted.
-                crop: mb16::Crop {
-                    left: sps.frame_crop_left as usize,
-                    right: sps.frame_crop_right as usize,
-                    top: sps.frame_crop_top as usize * sps.crop_unit_y() / 2,
-                    bottom: sps.frame_crop_bottom as usize * sps.crop_unit_y() / 2,
-                },
+                crop: crop_of(sps),
                 max_refs: sps.max_num_ref_frames.max(1) as usize,
                 log2_max_frame_num: sps.log2_max_frame_num,
                 is_reference: nal_ref_idc != 0,
@@ -1980,7 +1472,7 @@ impl Decoder {
             log2_max_frame_num,
             is_reference,
             idr_long_term,
-            mut mmco_ops,
+            mmco_ops,
             ..
         } = pic;
         // Operation 5 restarts the order count at this picture (§8.2.1), and all
@@ -1998,6 +1490,8 @@ impl Decoder {
         fd.finish_filter(deblock && !abl_deblock(), filter_offset_a, filter_offset_b);
         // The necessary DPB plane clone (rec_y/u/v → RefFrame) — measured as its own
         // stage, OUTSIDE the Finalize scope so the two don't double-count.
+        #[cfg(feature = "std")]
+        let is_reference = !fd.finish_shared() && is_reference;
         let reference = if is_reference {
             let _dg = rusty_h264_common::prof::scope(rusty_h264_common::prof::Stage::DpbClone);
             Some(fd.as_reference_pooled(
@@ -2019,33 +1513,13 @@ impl Decoder {
                 reference.long_term = true;
                 reference.long_term_idx = 0;
             }
-            let reference = reference; // RefFrame from as_reference_pooled
-            if self.detach_dpb {
-                self.detached_mmco = core::mem::take(&mut mmco_ops);
-                self.detached_frame_num = frame_num;
-                self.detached_log2_max_frame_num = log2_max_frame_num;
-                self.detached_max_refs = max_refs;
-                self.detached_idr_long_term = idr_long_term;
-                if let Some(slot) = self.progress_slot.take() {
-                    // Phase B: fold finished planes into the pre-shared Arc.
-                    Self::fill_progress_slot(&slot, reference);
-                    slot.mark_fully_ready();
-                    self.detached_ref = Some(slot);
-                } else {
-                    let arc = crate::sync::Arc::new(reference);
-                    arc.mark_fully_ready();
-                    self.detached_ref = Some(arc);
-                }
-            } else {
-                reference.mark_fully_ready();
-                self.prev_ref_frame_num = self.apply_ref_marking(
-                    reference,
-                    &mmco_ops,
-                    frame_num,
-                    log2_max_frame_num,
-                    max_refs,
-                );
-            }
+            self.prev_ref_frame_num = self.apply_ref_marking(
+                reference,
+                &mmco_ops,
+                frame_num,
+                log2_max_frame_num,
+                max_refs,
+            );
         }
         self.sc_mmco = mmco_ops; // scratch back (capacity survives)
         let (frame, pool) = fd.into_frame_recycle(crop);
@@ -2075,54 +1549,6 @@ impl Decoder {
             self.field_pocs.remove(0);
         }
         self.field_pocs.push((frame_num, p[0].min(p[1]), p));
-    }
-
-    /// Frame-MT: commit an already-shared reference Arc (Phase B progress slot).
-    /// Applies the detached picture's reference + MMCO onto `self.refs` and
-    /// returns the updated `prev_ref_frame_num`.
-    pub(crate) fn commit_detached_ref_arc(&mut self, reference: Ref) -> Result<u32, DecodeError> {
-        reference.mark_fully_ready();
-        let mmco = core::mem::take(&mut self.detached_mmco);
-        let frame_num = self.detached_frame_num;
-        let log2 = self.detached_log2_max_frame_num;
-        let max_refs = self.detached_max_refs;
-        self.prev_ref_frame_num =
-            self.apply_ref_marking_arc(reference, &mmco, frame_num, log2, max_refs);
-        Ok(self.prev_ref_frame_num)
-    }
-
-    /// Fold a finished `as_reference_pooled` snapshot into a Phase B progress Arc:
-    /// lock-free frozen planes + coloc meta (no steady-state RwLock on DPB MC).
-    fn fill_progress_slot(slot: &Ref, mut finished: crate::RefFrame) {
-        let planes = FrozenPlanes {
-            py: core::mem::take(&mut finished.py),
-            pu: core::mem::take(&mut finished.pu),
-            pv: core::mem::take(&mut finished.pv),
-        };
-        if let Some(live) = &slot.live {
-            let _w = live.wait.lock_pf();
-            {
-                let mut m = live.meta.write_pf();
-                m.frame_num = finished.frame_num;
-                m.poc = finished.poc;
-                m.long_term = finished.long_term;
-                m.long_term_idx = finished.long_term_idx;
-                m.mv = core::mem::take(&mut finished.mv);
-                m.ref_idx = core::mem::take(&mut finished.ref_idx);
-                m.mv1 = core::mem::take(&mut finished.mv1);
-                m.ref_idx1 = core::mem::take(&mut finished.ref_idx1);
-                m.poc_luts = finished.poc_luts;
-                m.w4 = finished.w4;
-                m.motion_ready = true;
-            }
-            let _ = slot.frozen.set(planes);
-            slot.ready_rows
-                .store(slot.ch, core::sync::atomic::Ordering::Release);
-            live.cv.notify_all();
-        } else {
-            let _ = slot.frozen.set(planes);
-            slot.mark_fully_ready();
-        }
     }
 
     /// `Vec::retain` over the DPB, except a reference removed by adaptive
@@ -2159,7 +1585,7 @@ impl Decoder {
     /// boundary (see `reclaim_retired`).
     fn slide_window(&mut self, cap: usize) {
         while self.refs.len() > cap {
-            match self.refs.iter().rposition(|r| !r.is_long_term()) {
+            match self.refs.iter().rposition(|r| !r.long_term) {
                 Some(pos) => {
                     let evicted = self.refs.remove(pos);
                     self.retired.push(evicted);
@@ -2175,14 +1601,8 @@ impl Decoder {
     /// frame something still holds (it shouldn't) is simply dropped un-recycled.
     fn reclaim_retired(&mut self) {
         for arc in self.retired.drain(..) {
-            if let Ok(mut rf) = crate::sync::Arc::try_unwrap(arc) {
-                if let Some(f) = rf.frozen.take() {
-                    if !f.py.is_empty() {
-                        self.plane_pool.push(f.py);
-                        self.plane_pool.push(f.pu);
-                        self.plane_pool.push(f.pv);
-                    }
-                } else if !rf.py.is_empty() {
+            if let Ok(rf) = crate::sync::Arc::try_unwrap(arc) {
+                if !rf.py.is_empty() {
                     self.plane_pool.push(rf.py);
                     self.plane_pool.push(rf.pu);
                     self.plane_pool.push(rf.pv);
@@ -2190,15 +1610,12 @@ impl Decoder {
                 // The motion snapshot retires with the frame. Empty grids (a
                 // Baseline stream, where `b_possible` gates them off) are not
                 // worth pooling -- every take would only scan past them.
-                for v in [core::mem::take(&mut rf.mv), core::mem::take(&mut rf.mv1)] {
+                for v in [rf.motion.mv, rf.motion.mv1] {
                     if !v.is_empty() {
                         self.mv_pool.push(v);
                     }
                 }
-                for v in [
-                    core::mem::take(&mut rf.ref_idx),
-                    core::mem::take(&mut rf.ref_idx1),
-                ] {
+                for v in [rf.motion.ref_idx, rf.motion.ref_idx1] {
                     if !v.is_empty() {
                         self.ref_pool.push(v);
                     }
@@ -2252,17 +1669,10 @@ impl Decoder {
                     pv: vec![128; (cw / 2 + 2 * CPAD) * (ch / 2 + 2 * CPAD)],
                     cw,
                     ch,
-                    ready_rows: core::sync::atomic::AtomicUsize::new(ch),
-                    live: None,
-                    frozen: crate::sync::Once::new(),
+                    shared: None,
                     frame_num: expected,
                     poc: 0,
-                    mv: Vec::new(),
-                    ref_idx: Vec::new(),
-                    mv1: Vec::new(),
-                    ref_idx1: Vec::new(),
-                    poc_luts: PocLuts::default(),
-                    w4: 0,
+                    motion: Motion::NONE,
                     long_term: false,
                     long_term_idx: 0,
                 }),
@@ -2273,6 +1683,26 @@ impl Decoder {
             expected = (expected + 1) % max_fn;
         }
         self.prev_ref_frame_num = (frame_num + max_fn - 1) % max_fn;
+    }
+
+    /// The picture a frame thread could not decode, as good as it gets: the rows that
+    /// were decoded, and below them those of `like` (or grey).
+    #[cfg(feature = "std")]
+    pub(crate) fn conceal(&mut self, sps: &ActiveSps, like: Option<&Ref>) -> YuvFrame {
+        let mut fd = match self.cur.take() {
+            Some(pic) => pic.fd,
+            None => {
+                let (w, h) = (sps.pic_width_in_mbs, sps.pic_height_in_mbs);
+                let mut fd = FrameDecoder::with_pool(
+                    w, h, 0, 0, Vec::new(), 0, false, false, false, GridPool::default(),
+                );
+                fd.set_writer(self.writer.take());
+                fd
+            }
+        };
+        fd.conceal(like);
+        fd.finish_shared();
+        fd.into_frame(crop_of(sps))
     }
 
     /// GATE 1 content route of the last completed picture — the 4-way cost
@@ -2381,87 +1811,6 @@ impl Decoder {
         }
         out_fn
     }
-
-    /// Like [`Self::apply_ref_marking`] but inserts an existing `Arc` (Phase B
-    /// progress slot / detached worker output).
-    fn apply_ref_marking_arc(
-        &mut self,
-        mut reference: Ref,
-        ops: &[Mmco],
-        frame_num: u32,
-        log2_max_frame_num: u32,
-        max_refs: usize,
-    ) -> u32 {
-        let max = 1i64 << log2_max_frame_num;
-        let curr = frame_num as i64;
-        let pic_num = |rf: &RefFrame| -> i64 {
-            let f = rf.fn_num() as i64;
-            if f > curr {
-                f - max
-            } else {
-                f
-            }
-        };
-
-        if ops.is_empty() {
-            let out_fn = reference.fn_num();
-            self.refs.insert(0, reference);
-            self.slide_window(max_refs);
-            return out_fn;
-        }
-
-        for &op in ops {
-            match op {
-                Mmco::Unref(diff) => {
-                    let target = curr - (diff as i64 + 1);
-                    self.retire_retain(|r| r.is_long_term() || pic_num(r) != target);
-                }
-                Mmco::UnrefLong(ltpn) => {
-                    self.retire_retain(|r| !(r.is_long_term() && r.lt_idx() == ltpn));
-                }
-                Mmco::AssignLong(diff, idx) => {
-                    let target = curr - (diff as i64 + 1);
-                    self.retire_retain(|r| !(r.is_long_term() && r.lt_idx() == idx));
-                    for r in self.refs.iter_mut() {
-                        if !r.is_long_term() && pic_num(r) == target {
-                            if r.live.is_some() {
-                                r.set_long_term_marks(true, idx);
-                            } else {
-                                let r = crate::sync::Arc::make_mut(r);
-                                r.long_term = true;
-                                r.long_term_idx = idx;
-                            }
-                        }
-                    }
-                }
-                Mmco::MaxLong(max_plus1) => {
-                    self.retire_retain(|r| !(r.is_long_term() && r.lt_idx() + 1 > max_plus1));
-                }
-                Mmco::Reset => {
-                    self.retired.append(&mut self.refs);
-                    reference.set_frame_num_live(0);
-                    if let Some(r) = crate::sync::Arc::get_mut(&mut reference) {
-                        r.frame_num = 0;
-                    }
-                }
-                Mmco::CurrentLong(idx) => {
-                    self.retire_retain(|r| !(r.is_long_term() && r.lt_idx() == idx));
-                    reference.set_long_term_marks(true, idx);
-                    if let Some(r) = crate::sync::Arc::get_mut(&mut reference) {
-                        r.long_term = true;
-                        r.long_term_idx = idx;
-                    }
-                }
-            }
-        }
-        let out_fn = reference.fn_num();
-        self.refs.insert(0, reference);
-        let cap = max_refs.max(16);
-        if self.refs.len() > cap {
-            self.retired.extend(self.refs.drain(cap..));
-        }
-        out_fn
-    }
 }
 
 /// A picture's display-order key: its order count, plus a base that keeps the keys of
@@ -2495,6 +1844,17 @@ pub(crate) fn display_key(
 pub(crate) fn flush_gop(gop: &mut Vec<(i32, YuvFrame)>, out: &mut Vec<YuvFrame>) {
     gop.sort_by_key(|(poc, _)| *poc);
     out.extend(gop.drain(..).map(|(_, f)| f));
+}
+
+/// `Crop` counts in units of 2 luma rows; CropUnitY is 4 when field coding is
+/// permitted.
+fn crop_of(sps: &Sps) -> mb16::Crop {
+    mb16::Crop {
+        left: sps.frame_crop_left as usize,
+        right: sps.frame_crop_right as usize,
+        top: sps.frame_crop_top as usize * sps.crop_unit_y() / 2,
+        bottom: sps.frame_crop_bottom as usize * sps.crop_unit_y() / 2,
+    }
 }
 
 /// Whether an access unit contains an IDR coded-slice NAL.
@@ -2664,20 +2024,19 @@ fn resolve_scaling(sps: &Sps, pps: &Pps) -> ([[i32; 16]; 6], [[i32; 64]; 2]) {
     (out4, out8)
 }
 
-/// Whether a picture's marking carries operation 5, read from its first slice
-/// header with `r` just past the picture-order fields. The frame-threading
-/// scheduler needs it before a worker has decoded the picture.
+/// A reference picture's marking: its operations, and whether an IDR picture is a
+/// long-term reference. Read from its first slice header with `r` just past
+/// `redundant_pic_cnt`: the frame-threading scheduler needs it before a worker has
+/// decoded the picture.
 #[cfg(feature = "std")]
-pub(crate) fn header_has_reset(
+pub(crate) fn parse_marking(
     r: &mut BitReader,
     pps: &Pps,
     slice_type: u32,
-) -> Result<bool, DecodeError> {
+    is_idr: bool,
+) -> Result<(Vec<Mmco>, bool), DecodeError> {
     let is_p = matches!(slice_type, 0 | 5);
     let is_b = matches!(slice_type, 1 | 6);
-    if pps.redundant_pic_cnt_present_flag {
-        r.read_ue()?;
-    }
     if is_b {
         r.read_bit()?; // direct_spatial_mv_pred_flag
     }
@@ -2702,8 +2061,12 @@ pub(crate) fn header_has_reset(
         }
     }
     let mut ops = Vec::new();
+    if is_idr {
+        let _no_output_of_prior_pics = r.read_bit()?;
+        return Ok((ops, r.read_bit()?));
+    }
     parse_mmco(r, &mut ops)?;
-    Ok(ops.contains(&Mmco::Reset))
+    Ok((ops, false))
 }
 
 /// Parses a non-IDR `dec_ref_pic_marking()` (spec §7.3.3.3) into `out`.
@@ -2776,10 +2139,10 @@ fn build_ref_list_p(
             f
         }
     };
-    let mut init: Vec<Ref> = dpb.iter().filter(|r| !r.is_long_term()).cloned().collect();
-    init.sort_by_key(|rf| core::cmp::Reverse(pic_num(rf.fn_num())));
-    let mut long: Vec<Ref> = dpb.iter().filter(|r| r.is_long_term()).cloned().collect();
-    long.sort_by_key(|rf| rf.lt_idx());
+    let mut init: Vec<Ref> = dpb.iter().filter(|r| !r.long_term).cloned().collect();
+    init.sort_by_key(|rf| core::cmp::Reverse(pic_num(rf.frame_num)));
+    let mut long: Vec<Ref> = dpb.iter().filter(|r| r.long_term).cloned().collect();
+    long.sort_by_key(|rf| rf.long_term_idx);
     init.extend(long);
     apply_list_modification(init, curr_frame_num, max_frame_num, num_active, mods)
 }
@@ -2800,18 +2163,18 @@ fn build_ref_list_b(
 ) -> Result<(Vec<Ref>, Vec<Ref>), DecodeError> {
     let mut less: Vec<Ref> = dpb
         .iter()
-        .filter(|r| !r.is_long_term() && r.pic_poc() < curr_poc)
+        .filter(|r| !r.long_term && r.poc < curr_poc)
         .cloned()
         .collect();
     let mut greater: Vec<Ref> = dpb
         .iter()
-        .filter(|r| !r.is_long_term() && r.pic_poc() > curr_poc)
+        .filter(|r| !r.long_term && r.poc > curr_poc)
         .cloned()
         .collect();
-    let mut long: Vec<Ref> = dpb.iter().filter(|r| r.is_long_term()).cloned().collect();
-    less.sort_by_key(|r| core::cmp::Reverse(r.pic_poc())); // nearest past first
-    greater.sort_by_key(|r| r.pic_poc()); // nearest future first
-    long.sort_by_key(|r| r.lt_idx());
+    let mut long: Vec<Ref> = dpb.iter().filter(|r| r.long_term).cloned().collect();
+    less.sort_by_key(|r| core::cmp::Reverse(r.poc)); // nearest past first
+    greater.sort_by_key(|r| r.poc); // nearest future first
+    long.sort_by_key(|r| r.long_term_idx);
 
     // With nothing on one side of the current picture both lists come out the
     // same, and List1 then starts with its second entry (§8.2.4.2.3). The rule
@@ -2859,7 +2222,7 @@ fn apply_list_modification(
     let mut refidx = 0usize;
     for &(idc, val) in mods {
         let matches: Box<dyn Fn(&RefFrame) -> bool> = if idc == 2 {
-            Box::new(move |r: &RefFrame| r.is_long_term() && r.lt_idx() == val)
+            Box::new(move |r: &RefFrame| r.long_term && r.long_term_idx == val)
         } else {
             let abs_diff = (val as i64) + 1;
             let no_wrap = if idc == 0 {
@@ -2884,9 +2247,9 @@ fn apply_list_modification(
                 no_wrap
             };
             Box::new(move |r: &RefFrame| {
-                let f = r.fn_num() as i64;
+                let f = r.frame_num as i64;
                 let pn = if f > curr { f - max } else { f };
-                !r.is_long_term() && pn == target
+                !r.long_term && pn == target
             })
         };
         let found = init.iter().find(|r| matches(r)).cloned();
@@ -2895,13 +2258,13 @@ fn apply_list_modification(
                 let cand: Vec<String> = init
                     .iter()
                     .map(|r| {
-                        let f = r.fn_num() as i64;
+                        let f = r.frame_num as i64;
                         let pn = if f > curr { f - max } else { f };
                         format!(
                             "(fn={} poc={} lt={} picnum={})",
-                            r.fn_num(),
-                            r.pic_poc(),
-                            r.is_long_term(),
+                            r.frame_num,
+                            r.poc,
+                            r.long_term,
                             pn
                         )
                     })
@@ -2941,24 +2304,9 @@ mod tests {
 
     fn ref_at(poc: i32, fnum: u32) -> Ref {
         crate::sync::Arc::new(RefFrame {
-            py: vec![],
-            pu: vec![],
-            pv: vec![],
-            cw: 0,
-            ch: 0,
-            ready_rows: core::sync::atomic::AtomicUsize::new(0),
-            live: None,
-            frozen: crate::sync::Once::new(),
             frame_num: fnum,
             poc,
-            mv: Vec::new(),
-            ref_idx: Vec::new(),
-            mv1: Vec::new(),
-            ref_idx1: Vec::new(),
-            poc_luts: PocLuts::default(),
-            w4: 0,
-            long_term: false,
-            long_term_idx: 0,
+            ..RefFrame::default()
         })
     }
 

@@ -1,23 +1,25 @@
-//! Campaign #1 — frame-level decoder threading.
+//! Decoding several pictures at the same time.
 //!
-//! This is the ffmpeg-shaped parallel unit: one worker = one picture =
-//! slice parse (`decode_slice_*_inner`) + recon (`hl_decode_mb` equivalent)
-//! on the SAME thread. `edc_worker` must NOT spawn here (see `edc_spawn_worker`).
-//!
-//! Phase A: full-reference barrier (`RS_H264_FRAME_THREADS=N`).
-//! Phase B: `RS_H264_ROW_PROGRESS=1` — early-start when deps are in-flight,
-//! row watermarks on [`RefFrame::ready_rows`], MC via [`RefFrame::luma_guard`].
+//! One picture's macroblocks depend on each other in order, so the unit of work is
+//! the picture: one worker parses, reconstructs and filters it, as ffmpeg's frame
+//! threads do. The calling thread does everything that depends on the order of
+//! the stream, from the slice headers alone: order counts, reference marking and
+//! output order. Workers therefore never wait for each other's bookkeeping, only
+//! for the samples (and, in B-pictures, the motion) they predict from: see
+//! [`crate::rows`]. A chain of P-pictures runs in parallel this way too.
 //!
 //! Measure with `bench/pinmt.ps1` — not the 1T CPU race.
 
 use crate::params::{ActiveSps, Pps};
-use crate::sync::MutexPf;
-use crate::{DecodeError, Decoder, PocState, Ref, RefFrame};
-use alloc::collections::BTreeMap as HashMap;
+use crate::rows::{PicWriter, SharedPic};
+use crate::sync::{Arc, Mutex, MutexPf};
+use crate::{parse_marking, DecodeError, Decoder, Mmco, Motion, PocState, Ref, RefFrame};
+use alloc::collections::{BTreeMap, VecDeque};
 use rusty_h264_common::nal::{emulation_unprevent, split_annex_b};
 use rusty_h264_common::{BitReader, NalUnitType, YuvFrame};
+use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::sync::mpsc;
-use std::thread;
+use std::thread::{self, JoinHandle};
 
 /// `RS_H264_FRAME_THREADS` — 0/unset/1 = serial; N>1 = worker count.
 pub(crate) fn frame_threads() -> usize {
@@ -30,316 +32,487 @@ pub(crate) fn frame_threads() -> usize {
     })
 }
 
-pub(crate) fn row_progress_on() -> bool {
-    // Default OFF (Phase A barrier) — Phase B early-start is opt-in until it
-    // beats Phase A on pinmt wall. `RS_H264_ROW_PROGRESS=1` enables it.
-    //
-    // ROUTED AT BUILD TIME, like the rest of the knob inventory: an opt-in
-    // experiment is only reachable under `--features knobs`, and left runtime it
-    // keeps its whole path linked into every shipping decoder.
-    #[cfg(not(feature = "knobs"))]
-    {
-        false
-    }
-    #[cfg(feature = "knobs")]
-    {
-        static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-        *V.get_or_init(|| std::env::var_os("RS_H264_ROW_PROGRESS").is_some_and(|v| v == "1"))
-    }
-}
-
-/// Incremental strip publish into live planes. Default OFF — early-start still
-/// overlaps parse/setup while MC parks until finalize/freeze; strip copy was a
-/// measured wall regression vs Phase A. Opt in with `RS_H264_ROW_PUB=1`.
-pub(crate) fn row_publish_on() -> bool {
-    // Build-time routed for the same reason as `row_progress_on`: this one gates
-    // `publish_filtered_rows_to_slot`, the strip copy, which is pure weight in a
-    // build that can never turn it on.
-    #[cfg(not(feature = "knobs"))]
-    {
-        false
-    }
-    #[cfg(feature = "knobs")]
-    {
-        static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-        *V.get_or_init(|| std::env::var_os("RS_H264_ROW_PUB").is_some_and(|v| v == "1"))
-    }
-}
-
-/// Min published luma rows on an in-flight dep before early-starting when strip
-/// publish is on. Without strip publish, any in-flight dep is enough (MC parks).
-const EARLY_LEAD_ROWS: usize = 32;
-
-fn dep_allows_early(inflight: &HashMap<usize, Ref>, d: usize) -> bool {
-    let Some(r) = inflight.get(&d) else {
-        return false;
-    };
-    if r.frozen.get().is_some() {
-        return true;
-    }
-    if !row_publish_on() {
-        return true;
-    }
-    r.ready_rows.load(std::sync::atomic::Ordering::Acquire) >= EARLY_LEAD_ROWS
-}
-
-/// Parameter sets in force at one point of the stream.
-#[derive(Clone, Default)]
-struct ParamSets {
-    sps: HashMap<u32, std::sync::Arc<ActiveSps>>,
-    pps: HashMap<u32, std::sync::Arc<Pps>>,
-}
-
-struct PicPacket {
-    /// The sets active when this picture started. A stream may redefine an id
-    /// between pictures, so "the last set with this id" is the wrong one for
-    /// every picture before the change.
-    params: std::sync::Arc<ParamSets>,
-    nals: Vec<Vec<u8>>,
-    is_ref: bool,
+/// The part of a slice header that pictures are told apart and put in order by.
+struct Head {
+    first_mb: usize,
     is_idr: bool,
-    dep_refs: Vec<usize>,
-    /// Cropped coded size from the active SPS (for Phase B progress slots).
-    cw: usize,
-    ch: usize,
-    b_possible: bool,
-    mb_w: usize,
+    ref_idc: u8,
+    sps: Arc<ActiveSps>,
+    /// For the decoder in `mb16::interlaced`. Nothing below is filled in then.
+    interlaced: bool,
+    frame_num: u32,
+    idr_pic_id: u32,
+    poc_lsb: u32,
+    delta_poc: [i32; 2],
+    redundant: bool,
+    mmco: Vec<Mmco>,
+    long_term: bool,
 }
 
-struct JobOut {
-    idx: usize,
-    poc: i32,
-    frame: YuvFrame,
-    /// New reference for this picture, if `is_ref`. Marking applied by commit.
-    new_ref: Option<Ref>,
-    /// Worker decoder state after decode — carries mmco application helpers.
-    worker: Decoder,
-}
-
-/// Groups the stream into pictures. `None` if one of them needs the interlaced
-/// path, whose pictures depend on each other field by field.
-fn assemble(stream: &[u8]) -> Result<Option<Vec<PicPacket>>, DecodeError> {
-    let mut params = std::sync::Arc::new(ParamSets::default());
-    let mut pics: Vec<PicPacket> = Vec::new();
-    let mut cur: Option<PicPacket> = None;
-    let mut max_refs: Vec<usize> = Vec::new();
-
-    for nal in split_annex_b(stream) {
-        if nal.is_empty() {
-            continue;
+impl Head {
+    fn parse(rbsp: &[u8], is_idr: bool, ref_idc: u8, d: &Decoder) -> Result<Self, DecodeError> {
+        let mut r = BitReader::new(rbsp);
+        let first_mb = r.read_ue()? as usize;
+        let slice_type = r.read_ue()?;
+        let pps = d.pps.get(&r.read_ue()?).ok_or(DecodeError::MissingParameterSet)?;
+        let sps = d.sps.get(&pps.seq_parameter_set_id).ok_or(DecodeError::MissingParameterSet)?;
+        let mut h = Self {
+            first_mb,
+            is_idr,
+            ref_idc,
+            sps: Arc::clone(sps),
+            interlaced: false,
+            frame_num: r.read_bits(sps.log2_max_frame_num)?,
+            idr_pic_id: 0,
+            poc_lsb: 0,
+            delta_poc: [0; 2],
+            redundant: false,
+            mmco: Vec::new(),
+            long_term: false,
+        };
+        let field_pic = !sps.frame_mbs_only && r.read_bit()?;
+        h.interlaced = Decoder::needs_interlaced(sps, pps, field_pic, slice_type % 5 == 1);
+        if h.interlaced {
+            return Ok(h);
         }
-        let nal_type = NalUnitType::from_id(nal[0]);
-        let nal_ref_idc = (nal[0] >> 5) & 3;
-        let rbsp = emulation_unprevent(&nal[1..]);
+        if is_idr {
+            h.idr_pic_id = r.read_ue()?;
+        }
+        if sps.pic_order_cnt_type == 0 {
+            h.poc_lsb = r.read_bits(sps.log2_max_pic_order_cnt_lsb)?;
+            if pps.bottom_field_pic_order_present {
+                h.delta_poc[1] = r.read_se()?;
+            }
+        } else if sps.pic_order_cnt_type == 1 && !sps.delta_pic_order_always_zero {
+            h.delta_poc[0] = r.read_se()?;
+            if pps.bottom_field_pic_order_present {
+                h.delta_poc[1] = r.read_se()?;
+            }
+        }
+        h.redundant = pps.redundant_pic_cnt_present_flag && r.read_ue()? != 0;
+        if ref_idc != 0 && !h.redundant {
+            (h.mmco, h.long_term) = parse_marking(&mut r, pps, slice_type, is_idr)?;
+        }
+        Ok(h)
+    }
+
+    /// Whether a slice with this header starts a new picture after `prev`
+    /// (§7.4.1.2.4). Also when its first slice was lost.
+    fn starts_picture(&self, prev: &Self) -> bool {
+        self.first_mb == 0
+            || self.frame_num != prev.frame_num
+            || self.is_idr != prev.is_idr
+            || (self.ref_idc == 0) != (prev.ref_idc == 0)
+            || self.idr_pic_id != prev.idr_pic_id
+            || self.poc_lsb != prev.poc_lsb
+            || self.delta_poc != prev.delta_poc
+    }
+
+    fn size(&self) -> (usize, usize) {
+        (self.sps.pic_width_in_mbs * 16, self.sps.pic_height_in_mbs * 16)
+    }
+}
+
+/// A picture for a worker, with the decoder state it starts from.
+struct Job {
+    seq: u64,
+    head: Head,
+    /// The slices, without emulation prevention.
+    slices: Vec<Vec<u8>>,
+    sps: BTreeMap<u32, Arc<ActiveSps>>,
+    pps: BTreeMap<u32, Arc<Pps>>,
+    refs: Vec<Ref>,
+    prev_ref_frame_num: u32,
+    poc: PocState,
+    writer: Option<PicWriter>,
+    spare: Option<YuvFrame>,
+}
+
+struct Done {
+    seq: u64,
+    frame: YuvFrame,
+    error: Option<DecodeError>,
+}
+
+fn work(d: &mut Decoder, mut job: Job) -> Done {
+    let run = catch_unwind(AssertUnwindSafe(|| {
+        d.cur = None;
+        d.sps = job.sps;
+        d.pps = job.pps;
+        d.refs = job.refs.clone();
+        d.prev_ref_frame_num = job.prev_ref_frame_num;
+        d.poc = job.poc;
+        d.writer = job.writer.take();
+        if let Some(frame) = job.spare.take() {
+            d.recycle_frame(frame);
+        }
+        let mut frame = Ok(None);
+        for slice in &job.slices {
+            // A slice before this one is lost.
+            let next_mb = d.cur.as_ref().map_or(0, |pic| pic.next_mb);
+            if BitReader::new(slice).read_ue().is_ok_and(|first_mb| first_mb as usize > next_mb) {
+                break;
+            }
+            frame = d.decode_slice(slice, job.head.is_idr, job.head.ref_idc);
+            if !matches!(frame, Ok(None)) {
+                break;
+            }
+        }
+        let error = match frame {
+            Ok(Some(frame)) => return (frame, None),
+            Ok(None) => DecodeError::Truncated,
+            Err(e) => e,
+        };
+        (d.conceal(&job.head.sps, job.refs.first()), Some(error))
+    }));
+    let (frame, error) = run.unwrap_or_else(|_| {
+        // Its state may be anything. (The picture's writer went with it.)
+        *d = Decoder::new();
+        let frame = d.conceal(&job.head.sps, None);
+        (frame, Some(DecodeError::Internal("a picture's decoder panicked")))
+    });
+    // Neither may keep a picture from being used again.
+    d.refs.clear();
+    d.retired.clear();
+    Done { seq: job.seq, frame, error }
+}
+
+/// Decodes a stream on several threads, as it arrives: NAL units in, pictures out
+/// in display order. The pictures are those of [`Decoder`], byte for byte.
+///
+/// ```no_run
+/// # let packets: Vec<Vec<u8>> = Vec::new();
+/// let mut decoder = rusty_h264_decoder::StreamDecoder::new(4, 2);
+/// for nal in &packets {
+///     for frame in decoder.decode_nal(nal)? {
+///         // show it, then: decoder.recycle_frame(frame);
+///     }
+/// }
+/// for frame in decoder.flush() { /* the last ones */ }
+/// # Ok::<(), rusty_h264_decoder::DecodeError>(())
+/// ```
+///
+/// A damaged picture does not stop the stream: what can't be decoded of it is taken
+/// from the picture before, and [`StreamDecoder::take_error`] tells.
+///
+/// Interlaced streams are decoded on the calling thread.
+pub struct StreamDecoder {
+    /// Parameter sets, reference marking and order counts, in stream order. It also
+    /// decodes what the workers can't.
+    d: Decoder,
+    open: Option<(Head, Vec<Vec<u8>>)>,
+    pool: Vec<Arc<SharedPic>>,
+    spare: Vec<YuvFrame>,
+    jobs: Option<mpsc::Sender<Job>>,
+    done: mpsc::Receiver<Done>,
+    workers: Vec<JoinHandle<()>>,
+    running: usize,
+    next_seq: u64,
+    reorder: usize,
+    /// Pictures whose turn is not known yet: (IDR period, order count, number).
+    waiting: Vec<(u32, i32, u64)>,
+    /// Pictures in display order.
+    turn: VecDeque<u64>,
+    ready: BTreeMap<u64, YuvFrame>,
+    error: Option<DecodeError>,
+}
+
+impl StreamDecoder {
+    /// `threads` pictures are decoded at the same time. A picture is held back until
+    /// `reorder` others came after it or a new IDR period starts: the stream's
+    /// `max_num_reorder_frames`, or 16 if it does not say.
+    pub fn new(threads: usize, reorder: usize) -> Self {
+        let (jobs, queue) = mpsc::channel::<Job>();
+        let (tx, done) = mpsc::channel();
+        let queue = Arc::new(Mutex::new(queue));
+        let workers = (0..threads.max(1))
+            .map(|_| {
+                let (queue, tx) = (Arc::clone(&queue), tx.clone());
+                thread::spawn(move || {
+                    let mut d = Decoder::new();
+                    loop {
+                        let job = queue.lock_pf().recv();
+                        let Ok(job) = job else { return };
+                        if tx.send(work(&mut d, job)).is_err() {
+                            return;
+                        }
+                    }
+                })
+            })
+            .collect();
+        Self {
+            d: Decoder::new(),
+            open: None,
+            pool: Vec::new(),
+            spare: Vec::new(),
+            jobs: Some(jobs),
+            done,
+            workers,
+            running: 0,
+            next_seq: 0,
+            reorder,
+            waiting: Vec::new(),
+            turn: VecDeque::new(),
+            ready: BTreeMap::new(),
+            error: None,
+        }
+    }
+
+    /// Takes one NAL unit, without a start code or length, and returns the pictures
+    /// that are ready. Waits only when all threads have work.
+    ///
+    /// An error means that this unit was left out. The stream can go on.
+    pub fn decode_nal(&mut self, nal: &[u8]) -> Result<Vec<YuvFrame>, DecodeError> {
+        let Some((&header, body)) = nal.split_first() else {
+            return Ok(Vec::new());
+        };
+        let nal_type = NalUnitType::from_id(header);
         match nal_type {
             NalUnitType::Sps => {
-                let s = ActiveSps::parse(&rbsp)?;
-                std::sync::Arc::make_mut(&mut params)
-                    .sps
-                    .insert(s.seq_parameter_set_id, std::sync::Arc::new(s));
+                let s = ActiveSps::parse(&emulation_unprevent(body))?;
+                self.submit();
+                self.d.sps.insert(s.seq_parameter_set_id, Arc::new(s));
             }
             NalUnitType::Pps => {
-                let p = Pps::parse(&rbsp)?;
-                std::sync::Arc::make_mut(&mut params)
-                    .pps
-                    .insert(p.pic_parameter_set_id, std::sync::Arc::new(p));
+                let p = Pps::parse(&emulation_unprevent(body))?;
+                self.submit();
+                self.d.pps.insert(p.pic_parameter_set_id, Arc::new(p));
             }
             NalUnitType::IdrSlice | NalUnitType::NonIdrSlice => {
                 let is_idr = nal_type == NalUnitType::IdrSlice;
-                let mut r = BitReader::new(&rbsp);
-                let first_mb = r.read_ue()? as usize;
-                let slice_type = r.read_ue()?;
-                let pps_id = r.read_ue()?;
-                let pps = params
-                    .pps
-                    .get(&pps_id)
-                    .ok_or(DecodeError::MissingParameterSet)?;
-                let sps = params
-                    .sps
-                    .get(&pps.seq_parameter_set_id)
-                    .ok_or(DecodeError::MissingParameterSet)?;
-                let field_pic = !sps.frame_mbs_only && {
-                    r.read_bits(sps.log2_max_frame_num)?;
-                    r.read_bit()?
-                };
-                if Decoder::needs_interlaced(sps, pps, field_pic, slice_type % 5 == 1) {
-                    return Ok(None);
-                }
-                let mb_w = sps.pic_width_in_mbs as usize;
-                let mb_h = sps.pic_height_in_mbs as usize;
-                let cw = mb_w * 16;
-                let ch = mb_h * 16;
-                let b_possible = sps.profile_idc != 66;
-
-                if first_mb == 0 {
-                    if let Some(p) = cur.take() {
-                        pics.push(p);
-                    }
-                    max_refs.push(sps.max_num_ref_frames.max(1) as usize);
-                    cur = Some(PicPacket {
-                        params: std::sync::Arc::clone(&params),
-                        nals: vec![nal.to_vec()],
-                        is_ref: nal_ref_idc != 0,
-                        is_idr,
-                        dep_refs: Vec::new(),
-                        cw,
-                        ch,
-                        b_possible,
-                        mb_w,
-                    });
-                } else {
-                    let Some(p) = cur.as_mut() else {
-                        return Err(DecodeError::Unsupported(
-                            "slice continues a missing picture",
-                        ));
-                    };
-                    p.nals.push(nal.to_vec());
-                    p.is_ref |= nal_ref_idc != 0;
-                }
+                self.slice(emulation_unprevent(body).into_owned(), is_idr, (header >> 5) & 3)?;
             }
             _ => {}
         }
-    }
-    if let Some(p) = cur.take() {
-        pics.push(p);
+        Ok(self.take_ready(false))
     }
 
-    let mut prior_refs: Vec<usize> = Vec::new();
-    for (i, (pic, max_refs)) in pics.iter_mut().zip(max_refs).enumerate() {
-        if pic.is_idr {
-            prior_refs.clear();
-        } else {
-            let start = prior_refs.len().saturating_sub(max_refs);
-            pic.dep_refs = prior_refs[start..].to_vec();
+    /// Returns all pictures that were not returned yet, at the end of the stream or
+    /// before a jump. After it, go on with an IDR picture.
+    pub fn flush(&mut self) -> Vec<YuvFrame> {
+        self.submit();
+        while let Ok(Some(frame)) = self.here(|d| Ok(d.flush())) {
+            self.finished(frame);
         }
-        if pic.is_ref {
-            prior_refs.push(i);
-        }
+        self.settle();
+        self.take_ready(true)
     }
-    Ok(Some(pics))
-}
 
-/// Advance POC state from the first slice of a picture (submit-thread copy).
-/// Returns `(frame_num, pic_poc)` for progress-slot identity.
-fn advance_poc(
-    poc: &mut PocState,
-    packet: &PicPacket,
-) -> Result<(u32, i32), DecodeError> {
-    let nal = packet.nals.first().ok_or(DecodeError::Truncated)?;
-    let &hdr = nal.first().ok_or(DecodeError::Truncated)?;
-    let nal_ref_idc = (hdr >> 5) & 3;
-    let is_idr = NalUnitType::from_id(hdr) == NalUnitType::IdrSlice;
-    let rbsp = emulation_unprevent(&nal[1..]);
-    let mut r = BitReader::new(&rbsp);
-    let _first_mb = r.read_ue()?;
-    let slice_type = r.read_ue()?;
-    let pps_id = r.read_ue()?;
-    let ParamSets { sps, pps } = &*packet.params;
-    let pps = pps.get(&pps_id).ok_or(DecodeError::MissingParameterSet)?;
-    let sps = sps
-        .get(&pps.seq_parameter_set_id)
-        .ok_or(DecodeError::MissingParameterSet)?;
-    let frame_num = r.read_bits(sps.log2_max_frame_num)?;
-    if !sps.frame_mbs_only && r.read_bit()? {
-        return Err(DecodeError::Unsupported(
-            "interlace / field coding (field picture)",
-        ));
-    }
-    if is_idr {
-        let _idr_pic_id = r.read_ue()?;
-    }
-    let mut poc_lsb = 0u32;
-    let mut delta_poc = [0i32; 2];
-    if sps.pic_order_cnt_type == 0 {
-        poc_lsb = r.read_bits(sps.log2_max_pic_order_cnt_lsb)?;
-        if pps.bottom_field_pic_order_present {
-            delta_poc[1] = r.read_se()?;
-        }
-    } else if sps.pic_order_cnt_type == 1 && !sps.delta_pic_order_always_zero {
-        delta_poc[0] = r.read_se()?;
-        if pps.bottom_field_pic_order_present {
-            delta_poc[1] = r.read_se()?;
+    /// Hands a frame back, so that a later picture is decoded into its memory.
+    pub fn recycle_frame(&mut self, frame: YuvFrame) {
+        if self.spare.len() < self.workers.len() {
+            self.spare.push(frame);
         }
     }
-    let pic_poc = poc.compute_poc(
-        sps,
-        is_idr,
-        nal_ref_idc,
-        frame_num,
-        poc_lsb,
-        delta_poc,
-    );
-    if nal_ref_idc != 0 && !is_idr && crate::header_has_reset(&mut r, pps, slice_type)? {
-        // As a reference this picture counts as frame 0, order count 0.
-        poc.reset(delta_poc[1]);
-        return Ok((0, 0));
-    }
-    Ok((frame_num, pic_poc))
-}
 
-fn decode_pic_detached(
-    refs: Vec<Ref>,
-    packet: &PicPacket,
-    row_progress: bool,
-    prev_ref_frame_num: u32,
-    poc_state: PocState,
-    progress: Option<Ref>,
-) -> Result<JobOut, DecodeError> {
-    let mut d = Decoder::default();
-    d.sps = packet.params.sps.clone();
-    d.pps = packet.params.pps.clone();
-    d.refs = refs;
-    d.prev_ref_frame_num = prev_ref_frame_num;
-    d.detach_dpb = true;
-    d.frame_mt_row_progress = row_progress;
-    d.poc = poc_state;
-    d.progress_slot = progress;
-    let mut last_frame = None;
-    for nal in &packet.nals {
-        let mut au = Vec::with_capacity(4 + nal.len());
-        au.extend_from_slice(&[0, 0, 0, 1]);
-        au.extend_from_slice(nal);
-        if let Some(f) = d.decode(&au)? {
-            last_frame = Some(f);
-        }
+    /// The first error in a picture since the last call.
+    pub fn take_error(&mut self) -> Option<DecodeError> {
+        self.error.take()
     }
-    let frame = last_frame.ok_or(DecodeError::Truncated)?;
-    let poc = d.last_poc;
-    let new_ref = d.detached_ref.take();
-    Ok(JobOut {
-        idx: 0,
-        poc,
-        frame,
-        new_ref,
-        worker: d,
-    })
-}
 
-fn snapshot_refs(
-    dpb: &[Ref],
-    pics: &[PicPacket],
-    inflight: &HashMap<usize, Ref>,
-    deps: &[usize],
-    ref_done: &[bool],
-    row_progress: bool,
-) -> Vec<Ref> {
-    let mut refs = dpb.to_vec();
-    if !row_progress {
-        return refs;
+    /// Runs `decode` on this thread. A panic in it is an error, as in a worker.
+    fn here<T>(
+        &mut self,
+        decode: impl FnOnce(&mut Decoder) -> Result<T, DecodeError>,
+    ) -> Result<T, DecodeError> {
+        catch_unwind(AssertUnwindSafe(|| decode(&mut self.d))).unwrap_or_else(|_| {
+            // Its state may be anything.
+            let old = core::mem::replace(&mut self.d, Decoder::new());
+            (self.d.sps, self.d.pps, self.d.period) = (old.sps, old.pps, old.period.wrapping_add(1));
+            Err(DecodeError::Internal("a picture's decoder panicked"))
+        })
     }
-    // Most-recent unfinished dep first (DPB is most-recent-first).
-    for &d in deps.iter().rev() {
-        if ref_done.get(d).copied().unwrap_or(false) {
-            continue;
+
+    fn slice(&mut self, rbsp: Vec<u8>, is_idr: bool, ref_idc: u8) -> Result<(), DecodeError> {
+        let head = Head::parse(&rbsp, is_idr, ref_idc, &self.d)?;
+        if self.d.interlaced.is_some() && !head.interlaced && is_idr && head.first_mb == 0 {
+            self.d.leave_interlaced();
+            self.finish_late();
         }
-        if let Some(arc) = inflight.get(&d) {
-            if !refs.iter().any(|r| std::sync::Arc::ptr_eq(r, arc)) {
-                refs.insert(0, arc.clone());
+        if head.interlaced || self.d.interlaced.is_some() {
+            // These need the references of the pictures before them as they are.
+            self.submit();
+            let res = self.here(|d| d.decode_slice(&rbsp, is_idr, ref_idc));
+            self.finish_late();
+            return res.map(|_| ());
+        }
+        if head.redundant {
+            return Ok(());
+        }
+        if self.open.as_ref().is_some_and(|(first, _)| head.starts_picture(first)) {
+            self.submit();
+        }
+        match &mut self.open {
+            // Sent twice, or damaged. There are never more slices than macroblocks.
+            Some((last, _)) if head.first_mb <= last.first_mb => return Err(DecodeError::Truncated),
+            Some((last, slices)) => {
+                last.first_mb = head.first_mb;
+                slices.push(rbsp);
             }
+            None => self.open = Some((head, vec![rbsp])),
+        }
+        Ok(())
+    }
+
+    /// Does the open picture's bookkeeping and gives it to the workers. The steps
+    /// and their order are those of `Decoder::decode_slice`.
+    fn submit(&mut self) {
+        let Some((head, slices)) = self.open.take() else {
+            return;
+        };
+        let (d, sps) = (&mut self.d, &head.sps);
+        let (cw, ch) = head.size();
+        let max_refs = sps.max_num_ref_frames.max(1) as usize;
+        if head.is_idr {
+            d.period = d.period.wrapping_add(1);
+        }
+        if !sps.frame_mbs_only {
+            d.note_field_pocs(sps, head.is_idr, head.ref_idc, head.frame_num, head.poc_lsb, head.delta_poc);
+        }
+        let before = d.poc.clone();
+        let poc =
+            d.poc.compute_poc(sps, head.is_idr, head.ref_idc, head.frame_num, head.poc_lsb, head.delta_poc);
+        let reset = head.mmco.contains(&Mmco::Reset);
+        if reset {
+            d.poc.reset(head.delta_poc[1]);
+        }
+        if head.is_idr {
+            d.refs.clear();
+        } else if sps.gaps_in_frame_num_allowed {
+            d.insert_frame_num_gaps(head.frame_num, 1 << sps.log2_max_frame_num, max_refs, cw, ch);
+        }
+        let (refs, prev_ref_frame_num) = (d.refs.clone(), d.prev_ref_frame_num);
+        d.set_display_order(poc, head.is_idr, reset);
+        let writer = (head.ref_idc != 0).then(|| {
+            let writer = PicWriter::new(cw, ch, &mut self.pool);
+            let reference = RefFrame {
+                cw,
+                ch,
+                shared: Some(Arc::clone(writer.pic())),
+                frame_num: head.frame_num,
+                poc: if reset { 0 } else { poc },
+                motion: Motion::NONE,
+                long_term: head.long_term,
+                ..RefFrame::default()
+            };
+            d.prev_ref_frame_num = d.apply_ref_marking(
+                reference,
+                &head.mmco,
+                head.frame_num,
+                sps.log2_max_frame_num,
+                max_refs,
+            );
+            writer
+        });
+        d.retired.clear();
+        let seq = self.next_seq;
+        let place = (d.period, d.last_poc, seq);
+        let job = Job {
+            seq,
+            slices,
+            sps: d.sps.clone(),
+            pps: d.pps.clone(),
+            refs,
+            prev_ref_frame_num,
+            poc: before,
+            writer,
+            spare: self.spare.pop(),
+            head,
+        };
+        self.next_seq += 1;
+        self.place(place);
+        // One more than there are threads, so that none waits for this one.
+        // And no pile of finished pictures behind a slow one.
+        let most = self.workers.len() + 1;
+        while self.running >= most
+            || self.turn.len() > most && self.running > 0 && !self.turn.front().is_some_and(|n| self.ready.contains_key(n))
+        {
+            self.collect();
+        }
+        if self.jobs.as_ref().is_some_and(|jobs| jobs.send(job).is_ok()) {
+            self.running += 1;
         }
     }
-    let _ = pics;
-    refs
+
+    /// Waits for one picture.
+    fn collect(&mut self) {
+        match self.done.recv() {
+            Ok(done) => self.store(done),
+            Err(_) => self.running = 0, // no worker is left
+        }
+    }
+
+    fn store(&mut self, done: Done) {
+        self.running -= 1;
+        self.ready.insert(done.seq, done.frame);
+        if self.error.is_none() {
+            self.error = done.error;
+        }
+    }
+
+    /// Waits for all pictures.
+    fn settle(&mut self) {
+        while self.running > 0 {
+            self.collect();
+        }
+    }
+
+    /// Takes the pictures that `d` decoded itself.
+    fn finish_late(&mut self) {
+        while let Some(frame) = self.d.next_late() {
+            self.finished(frame);
+        }
+    }
+
+    fn finished(&mut self, frame: YuvFrame) {
+        let seq = self.next_seq;
+        self.next_seq += 1;
+        self.ready.insert(seq, frame);
+        self.place((self.d.last_period, self.d.last_poc, seq));
+    }
+
+    /// Puts a picture in display order as far as it is known.
+    fn place(&mut self, picture: (u32, i32, u64)) {
+        if self.waiting.last().is_some_and(|last| last.0 != picture.0) {
+            self.all_in_turn();
+        }
+        self.waiting.push(picture);
+        while self.waiting.len() > self.reorder {
+            let first = self.waiting.iter().enumerate().min_by_key(|(_, p)| **p);
+            let Some((i, _)) = first else { break };
+            let (.., seq) = self.waiting.remove(i);
+            self.turn.push_back(seq);
+        }
+    }
+
+    fn all_in_turn(&mut self) {
+        self.waiting.sort_unstable();
+        self.turn.extend(self.waiting.drain(..).map(|(.., seq)| seq));
+    }
+
+    fn take_ready(&mut self, all: bool) -> Vec<YuvFrame> {
+        while let Ok(done) = self.done.try_recv() {
+            self.store(done);
+        }
+        if all {
+            self.all_in_turn();
+        }
+        let mut out = Vec::new();
+        while let Some(frame) = self.turn.front().and_then(|seq| self.ready.remove(seq)) {
+            self.turn.pop_front();
+            out.push(frame);
+        }
+        out
+    }
+}
+
+impl Drop for StreamDecoder {
+    fn drop(&mut self) {
+        self.jobs = None;
+        for worker in self.workers.drain(..) {
+            let _ = worker.join();
+        }
+    }
 }
 
 pub(crate) fn decode_stream_threaded(
@@ -358,182 +531,19 @@ pub(crate) fn decode_stream_threaded_sink(
     threads: usize,
     mut sink: impl FnMut(YuvFrame),
 ) -> Result<usize, DecodeError> {
-    let threads = threads.max(1);
-    let row_progress = row_progress_on();
-    let Some(pics) = assemble(annex_b)? else {
-        let frames = Decoder::new().decode_stream_serial(annex_b)?;
-        let n = frames.len();
-        frames.into_iter().for_each(sink);
-        return Ok(n);
+    // As the serial path: each IDR period sorted as a whole, and no damage.
+    let mut stream = StreamDecoder::new(threads, usize::MAX);
+    let mut n = 0;
+    let mut give = |frames: Vec<YuvFrame>| {
+        n += frames.len();
+        frames.into_iter().for_each(&mut sink);
     };
-    let n = pics.len();
-    if n == 0 {
-        return Ok(0);
-    }
-
-    let (job_tx, job_rx) =
-        mpsc::sync_channel::<(usize, Vec<Ref>, u32, PocState, Option<Ref>)>(threads * 2);
-    let (res_tx, res_rx) = mpsc::channel::<Result<JobOut, DecodeError>>();
-
-    let pics_w = pics.clone();
-    thread::scope(|scope| {
-        let job_rx = std::sync::Arc::new(std::sync::Mutex::new(job_rx));
-        for _ in 0..threads {
-            let res_tx = res_tx.clone();
-            let job_rx = std::sync::Arc::clone(&job_rx);
-            let pics_w = pics_w.clone();
-            scope.spawn(move || loop {
-                let msg = { job_rx.lock_pf().recv() };
-                let Ok((idx, refs, prev_fn, poc_st, progress)) = msg else {
-                    break;
-                };
-                let Some(pic_w) = pics_w.get(idx) else { break };
-                let mut out = match decode_pic_detached(
-                    refs,
-                    pic_w,
-                    row_progress,
-                    prev_fn,
-                    poc_st,
-                    progress,
-                ) {
-                    Ok(o) => o,
-                    Err(e) => {
-                        let _ = res_tx.send(Err(e));
-                        break;
-                    }
-                };
-                out.idx = idx;
-                if res_tx.send(Ok(out)).is_err() {
-                    break;
-                }
-            });
-        }
-        drop(res_tx);
-
-        let mut ref_done = vec![false; n];
-        let mut dpb: Vec<Ref> = Vec::new();
-        let mut inflight: HashMap<usize, Ref> = HashMap::new();
-        let mut prev_ref_fn = 0u32;
-        let mut submit_poc = PocState::default();
-        let mut next_submit = 0usize;
-        let mut next_commit = 0usize;
-        let mut inflight_n = 0usize;
-        let mut pending: HashMap<usize, JobOut> = HashMap::new();
-        let mut frames_out = 0usize;
-        let mut gop: Vec<(i32, YuvFrame)> = Vec::new();
-
-        while next_commit < n {
-            while next_submit < n && inflight_n < threads * 2 {
-                // Bind the picture ONCE: it was indexed six times in this block,
-                // each a separate check against the same Vec.
-                let Some(pic) = pics.get(next_submit) else {
-                    break;
-                };
-                let deps_ok = pic.dep_refs.iter().all(|&d| {
-                    ref_done.get(d).copied().unwrap_or(false)
-                        || (row_progress && dep_allows_early(&inflight, d))
-                });
-                if !deps_ok {
-                    break;
-                }
-                let poc_for_worker = submit_poc.clone();
-                let (frame_num, pic_poc) = advance_poc(&mut submit_poc, pic)?;
-
-                let progress = if row_progress && pic.is_ref {
-                    let mut slot =
-                        RefFrame::new_progress_slot(pic.cw, pic.ch, pic.b_possible, pic.mb_w);
-                    RefFrame::init_progress_identity(&mut slot, frame_num, pic_poc);
-                    inflight.insert(next_submit, slot.clone());
-                    Some(slot)
-                } else {
-                    None
-                };
-
-                let refs = snapshot_refs(
-                    &dpb,
-                    &pics,
-                    &inflight,
-                    &pic.dep_refs,
-                    &ref_done,
-                    row_progress,
-                );
-                if job_tx
-                    .send((next_submit, refs, prev_ref_fn, poc_for_worker, progress))
-                    .is_err()
-                {
-                    return Err(DecodeError::Truncated);
-                }
-                inflight_n += 1;
-                next_submit += 1;
-            }
-
-            let job = res_rx.recv().map_err(|_| DecodeError::Truncated)??;
-            inflight_n -= 1;
-            pending.insert(job.idx, job);
-
-            while next_commit < n {
-                let Some(mut job) = pending.remove(&next_commit) else {
-                    break;
-                };
-                let is_idr = pics.get(next_commit).is_some_and(|p| p.is_idr);
-                if is_idr {
-                    dpb.clear();
-                }
-                // Operation 5 starts a new output order just as an IDR does.
-                if is_idr || job.worker.last_reset {
-                    gop.sort_by_key(|p| p.0);
-                    for (_, fr) in gop.drain(..) {
-                        sink(fr);
-                        frames_out += 1;
-                    }
-                }
-                if let Some(r) = job.new_ref.take() {
-                    r.mark_fully_ready();
-                    if row_progress {
-                        // The worker started from a guess (in-flight references).
-                        job.worker.refs = std::mem::take(&mut dpb);
-                    }
-                    // Otherwise every earlier reference was committed before this
-                    // picture was submitted, so the worker's own DPB is the exact
-                    // one -- including the placeholders it added for a gap in
-                    // `frame_num`, which `dpb` has never seen.
-                    job.worker.commit_detached_ref_arc(r)?;
-                    dpb = std::mem::take(&mut job.worker.refs);
-                    inflight.remove(&next_commit);
-                    if let Some(f) = ref_done.get_mut(next_commit) {
-                        *f = true;
-                    }
-                } else if pics.get(next_commit).is_some_and(|p| p.is_ref) {
-                    return Err(DecodeError::Truncated);
-                }
-                prev_ref_fn = job.worker.prev_ref_frame_num;
-                gop.push((job.poc, job.frame));
-                next_commit += 1;
-            }
-        }
-
-        gop.sort_by_key(|p| p.0);
-        for (_, fr) in gop.drain(..) {
-            sink(fr);
-            frames_out += 1;
-        }
-        drop(job_tx);
-        Ok(frames_out)
-    })
-}
-
-impl Clone for PicPacket {
-    fn clone(&self) -> Self {
-        Self {
-            nals: self.nals.clone(),
-            params: std::sync::Arc::clone(&self.params),
-            is_ref: self.is_ref,
-            is_idr: self.is_idr,
-            dep_refs: self.dep_refs.clone(),
-            cw: self.cw,
-            ch: self.ch,
-            b_possible: self.b_possible,
-            mb_w: self.mb_w,
+    for nal in split_annex_b(annex_b) {
+        give(stream.decode_nal(nal)?);
+        if let Some(e) = stream.take_error() {
+            return Err(e);
         }
     }
+    give(stream.flush());
+    stream.take_error().map_or(Ok(n), Err)
 }

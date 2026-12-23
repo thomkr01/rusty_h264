@@ -2005,9 +2005,11 @@ pub fn mc_luma_padded_pre(
     let (lo_x, lo_y) = (ix0 - 2, iy0 - 2);
     // Malformed-stream armor: a mutated stream can hand a reference whose plane
     // no longer matches the caller's geometry (mid-stream SPS change). The fast
-    // paths index arithmetically, so they require the buffer to be intact; the
-    // fallback below reads checked. One compare on the hot path.
-    let intact = stride >= pw + 2 * pad && padded.len() >= stride * (ph + 2 * pad);
+    // paths index arithmetically, so they require the rows they read to be there; the
+    // fallback below reads checked. One compare on the hot path. (A picture that is
+    // still being decoded ends below those rows.)
+    let intact = stride >= pw + 2 * pad
+        && padded.len() as isize >= stride as isize * (lo_y + p + (bh + 5) as isize);
     let in_range = intact
         && lo_x >= -p
         && lo_y >= -p
@@ -2117,9 +2119,9 @@ pub fn mc_chroma_padded_pair(
     );
     let (fx, fy) = (mvx & 7, mvy & 7);
     let p = pad as isize;
-    let intact = stride >= pw + 2 * pad
-        && pu.len() >= stride * (ph + 2 * pad)
-        && pv.len() >= stride * (ph + 2 * pad);
+    let rows = stride as isize * (iy0 + p + (bh + 1) as isize);
+    let intact =
+        stride >= pw + 2 * pad && pu.len() as isize >= rows && pv.len() as isize >= rows;
     let in_range = intact
         && ix0 >= -p
         && iy0 >= -p
@@ -2239,7 +2241,8 @@ pub fn mc_chroma_padded(
     );
     let (fx, fy) = (mvx & 7, mvy & 7);
     let p = pad as isize;
-    let intact = stride >= pw + 2 * pad && padded.len() >= stride * (ph + 2 * pad);
+    let intact = stride >= pw + 2 * pad
+        && padded.len() as isize >= stride as isize * (iy0 + p + (bh + 1) as isize);
     let in_range = intact
         && ix0 >= -p
         && iy0 >= -p

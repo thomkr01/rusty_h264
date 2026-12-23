@@ -17,6 +17,9 @@ categories = ["multimedia::video", "multimedia::encoding"]
 # No default features: `global-alloc` is this crate's (and the facade's) default;
 # `std` rides on this crate's own `std` feature.
 rusty_h264-common = { workspace = true, default-features = false }
+# `GrowPlane` only: the buffer that frame threads share a picture through while it
+# is decoded. Its `unsafe` stays in the one crate that may have it.
+rusty_h264-accel = { path = "../rusty_h264-accel", version = "0.19.0", optional = true }
 
 [features]
 # Bring-up symbol trace for the CABAC engine (`RH_CABAC_TRACE=1`): a per-bin
@@ -31,7 +34,7 @@ default = ["std", "global-alloc", "asm"]
 # the `RS_H264_*` knobs and the debug dumps. Without it the crate is `no_std` +
 # `alloc`: the serial decoder, one thread, every knob at its default. Needs
 # `libm` (through rusty_h264-common) without `std`.
-std = ["rusty_h264-common/std"]
+std = ["rusty_h264-common/std", "dep:rusty_h264-accel"]
 libm = ["rusty_h264-common/libm"]
 global-alloc = ["rusty_h264-common/global-alloc"]
 # Portable Rust SIMD kernels (x86-64 SSE2/AVX2, aarch64 NEON) — no assembler.
