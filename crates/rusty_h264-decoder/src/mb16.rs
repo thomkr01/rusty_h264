@@ -1194,6 +1194,13 @@ impl FrameDecoder {
         direct_8x8_inference: bool,
     ) {
         self.is_b = true;
+        if !self.b_possible {
+            // Its profile has no B slices, but here is one.
+            self.b_possible = true;
+            let n = (self.mb_w * 4) * (self.mb_h * 4);
+            self.mv1 = refill(core::mem::take(&mut self.mv1), n, (0, 0));
+            self.ref_idx1 = refill(core::mem::take(&mut self.ref_idx1), n, -1);
+        }
         self.refs1 = refs1;
         self.num_ref_active1 = num_ref_active1;
         self.direct_spatial = direct_spatial;

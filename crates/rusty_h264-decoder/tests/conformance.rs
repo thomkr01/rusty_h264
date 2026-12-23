@@ -285,3 +285,16 @@ fn slice_for_a_finished_field() {
     assert!(failed);
     while dec.flush().is_some() {}
 }
+
+/// A stream that says Baseline, which has no B slices, and has them anyway. Its
+/// references keep no motion for them, so the pictures can differ, but all are there.
+#[test]
+fn b_slices_in_a_baseline_stream() {
+    let main = include_bytes!("../../../tests/conformance_data/direct_from_list1.264");
+    let mut baseline = main.to_vec();
+    let sps = baseline.windows(4).position(|w| w[..3] == [0, 0, 1] && w[3] & 31 == 7).unwrap();
+    assert_eq!(baseline[sps + 4], 77);
+    baseline[sps + 4] = 66;
+    let pictures = |stream: &[u8]| Decoder::new().decode_stream(stream).unwrap();
+    assert_eq!(pictures(main).len(), pictures(&baseline).len());
+}
