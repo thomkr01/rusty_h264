@@ -1200,6 +1200,9 @@ impl Decoder {
 
         // Synthesize placeholder short-term references for any gap in frame_num
         // (spec §8.2.5.2) so the DPB / PicNum mapping stays correct.
+        if first_mb_in_slice == 0 {
+            self.keep_refs_of(sps.pic_width_in_mbs * 16, sps.pic_height_in_mbs * 16);
+        }
         if first_mb_in_slice == 0 && !is_idr && sps.gaps_in_frame_num_allowed {
             self.insert_frame_num_gaps(
                 frame_num,
@@ -1629,6 +1632,12 @@ impl Decoder {
         self.mv_pool.truncate(12);
         self.ref_pool.truncate(12);
         self.plane_pool.truncate(18);
+    }
+
+    /// Drops the references of another size than the picture that starts. Only an IDR
+    /// picture can change the size, but a damaged stream does it anywhere.
+    fn keep_refs_of(&mut self, cw: usize, ch: usize) {
+        self.refs.retain(|r| (r.cw, r.ch) == (cw, ch));
     }
 
     /// Inserts "non-existing" short-term reference frames for each `frame_num`

@@ -298,3 +298,33 @@ fn b_slices_in_a_baseline_stream() {
     let pictures = |stream: &[u8]| Decoder::new().decode_stream(stream).unwrap();
     assert_eq!(pictures(main).len(), pictures(&baseline).len());
 }
+
+/// A damaged stream that goes on in another size without a picture to start from.
+#[test]
+fn size_changes_without_an_idr() {
+    let streams: [&[u8]; 4] = [
+        include_bytes!("../../../tests/conformance_data/direct_from_list1.264"),
+        include_bytes!("../../../tests/conformance_data/weighted_b.264"),
+        include_bytes!("../../../tests/conformance_data/midrow_slices.264"),
+        include_bytes!("../../../tests/fuzz_seeds/cabac_b.264"),
+    ];
+    let mut sizes = std::collections::BTreeSet::new();
+    for first in streams {
+        for then in streams {
+            let sps = |s: &[u8]| split_annex_b(s).into_iter().find(|n| n[0] & 31 == 7).map(<[u8]>::to_vec).unwrap();
+            let info = rusty_h264_decoder::StreamInfo::parse(&sps(then)).unwrap();
+            sizes.insert((info.width, info.height));
+            let units = split_annex_b(first).into_iter().chain(split_annex_b(then).into_iter().filter(|n| n[0] & 31 != 5));
+            let mut stream = StreamDecoder::new(2, 2);
+            let mut serial = Decoder::new();
+            for unit in units {
+                let _ = stream.decode_nal(unit);
+                let _ = serial.decode(&[&[0, 0, 1], unit].concat());
+                // (A panic in a worker is an error there.)
+                let e = stream.take_error().map(|e| format!("{e:?}"));
+                assert!(!e.as_ref().is_some_and(|e| e.contains("panicked")), "{e:?}");
+            }
+        }
+    }
+    assert!(sizes.len() > 1, "{sizes:?}");
+}

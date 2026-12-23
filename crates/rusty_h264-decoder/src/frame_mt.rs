@@ -376,6 +376,7 @@ impl StreamDecoder {
         if reset {
             d.poc.reset(head.delta_poc[1]);
         }
+        d.keep_refs_of(cw, ch);
         if head.is_idr {
             d.refs.clear();
         } else if sps.gaps_in_frame_num_allowed {
