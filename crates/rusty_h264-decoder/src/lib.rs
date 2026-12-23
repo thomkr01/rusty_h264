@@ -195,7 +195,9 @@ pub use mb16::MvField;
 #[cfg(feature = "std")]
 pub use mb16::MV_DUMP;
 use params::ActiveSps;
-pub use params::{Pps, Sps};
+pub use params::{Pps, Sps, StreamInfo};
+/// The pictures that the decoders return.
+pub use rusty_h264_common::YuvFrame;
 
 /// Frame-MT worker count (`RS_H264_FRAME_THREADS`); one thread without `std`.
 #[cfg(feature = "std")]
@@ -259,7 +261,7 @@ use alloc::vec::Vec;
 use mb16::{FrameDecoder, GridPool, WeightTable};
 use rusty_h264_common::bit_reader::OutOfData;
 use rusty_h264_common::nal::{emulation_unprevent, find_start_code, split_annex_b};
-use rusty_h264_common::{BitReader, NalUnitType, YuvFrame};
+use rusty_h264_common::{BitReader, NalUnitType};
 
 /// Decode errors.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -2413,6 +2415,80 @@ mod tests {
         assert_eq!(get(1, 0), Some(((2, 2), 20)));
         assert_eq!(get(2, 0), None, "intra");
         assert_eq!(get(1, 5), Some(((2, 2), 10)), "the second slice's lists");
+    }
+
+    /// A Baseline header of 2x2 macroblocks, with what `vui` writes after it.
+    fn header(vui: impl FnOnce(&mut rusty_h264_common::BitWriter)) -> Vec<u8> {
+        let mut w = rusty_h264_common::BitWriter::new();
+        for v in [0x67, 66, 0, 30] {
+            w.write_bits(v, 8);
+        }
+        for v in [0, 0, 2, 1] {
+            w.write_ue(v);
+        }
+        w.write_bit(false);
+        w.write_ue(1);
+        w.write_ue(1);
+        for b in [true, true, true] {
+            w.write_bit(b);
+        }
+        for v in [0, 1, 0, 4] {
+            w.write_ue(v);
+        }
+        vui(&mut w);
+        w.rbsp_trailing_bits();
+        w.into_bytes()
+    }
+
+    #[test]
+    fn a_header_says_how_its_pictures_look() {
+        let silent = StreamInfo {
+            width: 30,
+            height: 24,
+            bit_depth: 8,
+            interlaced: false,
+            full_range: false,
+            matrix: 2,
+            max_reorder_frames: None,
+        };
+        assert_eq!(StreamInfo::parse(&header(|w| w.write_bit(false))), Ok(silent));
+        // Everything there can be before the reorder depth.
+        let whole = header(|w| {
+            w.write_bits(0b11, 2);
+            w.write_bits(255, 8);
+            w.write_bits(0x0401_0301, 32);
+            w.write_bits(0b11, 2);
+            w.write_bits(0b1_101_1_1, 6);
+            w.write_bits(0x01_01_01, 24);
+            w.write_bit(true);
+            w.write_ue(2);
+            w.write_ue(2);
+            w.write_bit(true);
+            w.write_bits(0x0101_0101, 32);
+            w.write_bits(0x7878_7878, 32);
+            w.write_bit(true);
+            for _ in 0..2 {
+                w.write_bit(true);
+                w.write_ue(1);
+                w.write_bits(0x44, 8);
+                for v in [5, 6] {
+                    w.write_ue(v);
+                    w.write_ue(v);
+                    w.write_bit(false);
+                }
+                w.write_bits(0x5_5555, 20);
+            }
+            w.write_bits(0b0111, 4);
+            for v in [0, 0, 9, 9, 3, 4] {
+                w.write_ue(v);
+            }
+        });
+        let told = StreamInfo { full_range: true, matrix: 1, max_reorder_frames: Some(3), ..silent };
+        assert_eq!(StreamInfo::parse(&whole), Ok(told));
+        // Cut off after the colours: they still count.
+        let short = StreamInfo::parse(&whole[..25]).unwrap();
+        assert_eq!((short.full_range, short.matrix, short.max_reorder_frames), (true, 1, None));
+        assert!(StreamInfo::parse(&[0x68, 1, 2]).is_err() && StreamInfo::parse(&[]).is_err());
     }
 
     #[test]

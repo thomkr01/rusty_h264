@@ -16,7 +16,8 @@ use alloc::string::{String, ToString};
 use alloc::vec;
 #[allow(unused_imports)]
 use alloc::vec::Vec;
-use rusty_h264_common::BitReader;
+use rusty_h264_common::nal::emulation_unprevent;
+use rusty_h264_common::{BitReader, NalUnitType};
 
 /// Profiles that carry the High-profile SPS prefix (`chroma_format_idc`,
 /// bit-depths, scaling matrices). Decoding their SPS with the Baseline layout
@@ -169,6 +170,138 @@ pub(crate) struct ActiveSps {
     pub mbaff: bool,
     /// Bits per luma and chroma sample, 8 to 14.
     pub depth: [u8; 2],
+    pub vui: Vui,
+}
+
+/// What the decoder does not need itself, but who shows the pictures does (Annex E).
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct Vui {
+    full_range: bool,
+    matrix: u8,
+    max_reorder_frames: Option<u32>,
+}
+
+impl Vui {
+    /// Reads from `vui_parameters_present_flag` on. What a damaged or shortened header
+    /// does not hold stays unspecified: the pictures can be decoded without it.
+    fn parse(r: &mut BitReader) -> Self {
+        let mut vui = Self { full_range: false, matrix: 2, max_reorder_frames: None };
+        let _ = vui.read(r);
+        vui
+    }
+
+    fn read(&mut self, r: &mut BitReader) -> Result<(), DecodeError> {
+        if !r.read_bit()? {
+            return Ok(());
+        }
+        // aspect_ratio_info: 255 is Extended_SAR, with a width and a height.
+        if r.read_bit()? && r.read_bits(8)? == 255 {
+            r.read_bits(32)?;
+        }
+        // overscan_info
+        if r.read_bit()? {
+            r.read_bit()?;
+        }
+        // video_signal_type: the format, the range, then maybe the colours.
+        if r.read_bit()? {
+            r.read_bits(3)?;
+            self.full_range = r.read_bit()?;
+            if r.read_bit()? {
+                r.read_bits(16)?;
+                self.matrix = r.read_bits(8)? as u8;
+            }
+        }
+        // chroma_loc_info
+        if r.read_bit()? {
+            r.read_ue()?;
+            r.read_ue()?;
+        }
+        // timing_info
+        if r.read_bit()? {
+            r.read_bits(32)?;
+            r.read_bits(32)?;
+            r.read_bit()?;
+        }
+        let nal_hrd = r.read_bit()?;
+        if nal_hrd {
+            skip_hrd(r)?;
+        }
+        let vcl_hrd = r.read_bit()?;
+        if vcl_hrd {
+            skip_hrd(r)?;
+        }
+        if nal_hrd || vcl_hrd {
+            r.read_bit()?; // low_delay_hrd_flag
+        }
+        r.read_bit()?; // pic_struct_present_flag
+        if r.read_bit()? {
+            // bitstream_restriction: four limits come before the one that is wanted.
+            r.read_bit()?;
+            for _ in 0..4 {
+                r.read_ue()?;
+            }
+            self.max_reorder_frames = Some(r.read_ue()?).filter(|n| *n <= 16);
+        }
+        Ok(())
+    }
+}
+
+/// `hrd_parameters()` (E.1.2).
+fn skip_hrd(r: &mut BitReader) -> Result<(), DecodeError> {
+    let last = r.read_ue()?;
+    if last > 31 {
+        return Err(DecodeError::Unsupported("invalid cpb_cnt"));
+    }
+    r.read_bits(8)?;
+    for _ in 0..=last {
+        r.read_ue()?;
+        r.read_ue()?;
+        r.read_bit()?;
+    }
+    r.read_bits(20)?;
+    Ok(())
+}
+
+/// What a stream's header says about its pictures, for a player to know before it
+/// decodes one.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct StreamInfo {
+    /// Width of the pictures, without what is cropped.
+    pub width: usize,
+    /// Height of the pictures, without what is cropped.
+    pub height: usize,
+    /// Bits per sample. [`crate::Decoder`] takes 8, [`crate::Decoder16`] 8 to 14.
+    pub bit_depth: u8,
+    /// Whether pictures may be stored as two fields (`frame_mbs_only_flag` is 0). Some
+    /// encoders say so and store only whole frames.
+    pub interlaced: bool,
+    /// Whether samples use all values, and not only 16 to 235 (chroma: 240).
+    pub full_range: bool,
+    /// `matrix_coefficients` (Table E-5): 1 is BT.709, 5 and 6 are BT.601, 2 is
+    /// unspecified.
+    pub matrix: u8,
+    /// `max_num_reorder_frames`, if the stream says it.
+    pub max_reorder_frames: Option<u32>,
+}
+
+impl StreamInfo {
+    /// Reads a sequence parameter set: a NAL unit without a start code or length.
+    pub fn parse(nal: &[u8]) -> Result<Self, DecodeError> {
+        let body = match nal.split_first() {
+            Some((&head, body)) if NalUnitType::from_id(head) == NalUnitType::Sps => body,
+            _ => return Err(DecodeError::Unsupported("not a sequence parameter set")),
+        };
+        let sps = ActiveSps::parse_deep(&emulation_unprevent(body))?;
+        Ok(Self {
+            width: sps.display_width(),
+            height: sps.display_height(),
+            bit_depth: sps.depth[0].max(sps.depth[1]),
+            interlaced: !sps.frame_mbs_only,
+            full_range: sps.vui.full_range,
+            matrix: sps.vui.matrix,
+            max_reorder_frames: sps.vui.max_reorder_frames,
+        })
+    }
 }
 
 impl core::ops::Deref for ActiveSps {
@@ -334,7 +467,7 @@ impl ActiveSps {
                 return Err(DecodeError::Unsupported("crop exceeds frame"));
             }
         }
-        // vui_parameters_present_flag and trailing bits ignored.
+        let vui = Vui::parse(&mut r);
         let sps = Sps {
             profile_idc,
             level_idc,
@@ -364,6 +497,7 @@ impl ActiveSps {
             poc_cycle,
             mbaff,
             depth,
+            vui,
         })
     }
 }
